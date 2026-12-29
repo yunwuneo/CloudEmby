@@ -1,6 +1,17 @@
 import { Link } from 'react-router-dom';
-import { CheckCircle2, HardDrive, Pencil, PlugZap, Trash2, XCircle } from 'lucide-react';
-import type { DriveItem, DriveTestResponse } from '../../types/admin';
+import {
+  CheckCircle2,
+  Cloud,
+  HardDrive,
+  Pencil,
+  PlugZap,
+  QrCode,
+  ShieldAlert,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
+import type { DriveAuthStatus, DriveItem, DriveTestResponse } from '../../types/admin';
+import { formatDateTime } from '../../lib/format';
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
@@ -14,8 +25,37 @@ interface DriveCardProps {
   testResult?: DriveTestResponse | null;
   onTest: () => void;
   onToggle: (enabled: boolean) => void;
+  onReauth: () => void;
   onEdit: () => void;
   onDelete: () => void;
+}
+
+function formatTokenValidity(
+  expiresAt: string | null,
+  authStatus: DriveAuthStatus | null,
+): { text: string; toneClass: string } {
+  if (authStatus === 'reauth_required') {
+    return { text: '已失效', toneClass: 'text-status-danger-text font-medium' };
+  }
+  if (!expiresAt) {
+    return { text: '—', toneClass: 'text-ink-secondary' };
+  }
+  const ts = Date.parse(expiresAt);
+  if (Number.isNaN(ts)) {
+    return { text: '—', toneClass: 'text-ink-secondary' };
+  }
+  const diffMs = ts - Date.now();
+  if (diffMs <= 0) {
+    return { text: '预计已到期，建议续期', toneClass: 'text-status-warn-text font-medium' };
+  }
+  const diffHours = diffMs / 3_600_000;
+  const toneClass =
+    authStatus === 'expiring_soon' ? 'text-status-warn-text font-medium' : 'text-ink-secondary';
+  if (diffHours < 24) {
+    return { text: `剩余 ${Math.max(1, Math.floor(diffHours))} 小时`, toneClass };
+  }
+  const diffDays = Math.floor(diffHours / 24);
+  return { text: `剩余 ${diffDays} 天`, toneClass };
 }
 
 export function DriveCard({
@@ -25,18 +65,27 @@ export function DriveCard({
   testResult,
   onTest,
   onToggle,
+  onReauth,
   onEdit,
   onDelete,
 }: DriveCardProps) {
   const isMock = drive.provider_type === 'mock';
   const isOpenList = drive.provider_type === 'openlist';
+  const is115 = drive.provider_type === '115_open';
   const providerLabel = isOpenList ? 'OpenList' : isMock ? 'Mock' : '115 开放平台';
   const authLabel =
-    drive.auth_mode === 'token'
-      ? '静态 Token'
-      : drive.auth_mode === 'password'
-        ? '账号密码'
-        : '无需鉴权';
+    drive.auth_mode === 'pkce_oauth'
+      ? 'PKCE OAuth'
+      : drive.auth_mode === 'token'
+        ? '静态 Token'
+        : drive.auth_mode === 'password'
+          ? '账号密码'
+          : '无需鉴权';
+
+  const Icon = is115 ? Cloud : HardDrive;
+  const needsReauth = is115 && drive.auth_status === 'reauth_required';
+  const expiringSoon = is115 && drive.auth_status === 'expiring_soon';
+  const tokenValidity = is115 ? formatTokenValidity(drive.token_expires_at, drive.auth_status) : null;
 
   return (
     <Card
@@ -51,12 +100,14 @@ export function DriveCard({
             <span
               className={cn(
                 'inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border',
-                drive.is_enabled
-                  ? 'border-accent-border bg-accent-soft text-accent-text'
-                  : 'border-border-default bg-surface-subtle text-ink-muted',
+                !drive.is_enabled
+                  ? 'border-border-default bg-surface-subtle text-ink-muted'
+                  : needsReauth
+                    ? 'border-status-danger-border bg-status-danger-bg text-status-danger-text'
+                    : 'border-accent-border bg-accent-soft text-accent-text',
               )}
             >
-              <HardDrive className="h-4 w-4" strokeWidth={1.75} />
+              <Icon className="h-4 w-4" strokeWidth={1.75} />
             </span>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
@@ -64,10 +115,33 @@ export function DriveCard({
                   {drive.name}
                 </h3>
               </div>
-              <div className="mt-0.5 flex items-center gap-1.5">
-                <Badge variant={isOpenList ? 'info' : 'mono'}>
+              <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                <Badge variant={is115 ? 'accent' : isOpenList ? 'info' : 'mono'}>
                   {providerLabel}
                 </Badge>
+                {is115 && drive.auth_status === 'authorized' && (
+                  <Badge variant="ok" dot>
+                    已授权
+                  </Badge>
+                )}
+                {is115 && drive.auth_status === 'expiring_soon' && (
+                  <Badge
+                    variant="warn"
+                    dot
+                    title={
+                      drive.token_expires_at
+                        ? `到期时间：${formatDateTime(drive.token_expires_at)}`
+                        : undefined
+                    }
+                  >
+                    凭证即将过期
+                  </Badge>
+                )}
+                {is115 && drive.auth_status === 'reauth_required' && (
+                  <Badge variant="danger" dot>
+                    需重新扫码
+                  </Badge>
+                )}
                 {isMock && (
                   <span className="text-[11.5px] text-ink-muted">内置演示</span>
                 )}
@@ -102,6 +176,30 @@ export function DriveCard({
                   >
                     在系统设置中配置 →
                   </Link>
+                </dd>
+              </div>
+            </>
+          ) : is115 ? (
+            <>
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-ink-muted shrink-0">鉴权方式</dt>
+                <dd className="text-right text-ink-secondary">{authLabel}</dd>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-ink-muted shrink-0">AppID</dt>
+                <dd className="truncate text-right font-mono text-[12px] text-ink-primary">
+                  {drive.app_id_mask || '••••'}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-ink-muted shrink-0">凭证有效期</dt>
+                <dd
+                  title={
+                    drive.token_expires_at ? formatDateTime(drive.token_expires_at) : undefined
+                  }
+                  className={cn('text-right tabular-nums', tokenValidity?.toneClass)}
+                >
+                  {tokenValidity?.text}
                 </dd>
               </div>
             </>
@@ -164,6 +262,16 @@ export function DriveCard({
           </div>
         </dl>
 
+        {/* Inline 115 reauth warning */}
+        {needsReauth && !testResult && (
+          <div className="mt-3.5 flex items-start gap-2 rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-2 text-[12px] text-status-danger-text">
+            <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+            <span className="min-w-0 break-words leading-snug">
+              授权凭证已失效或超过 2 台设备限制被顶下线，请点击「重新扫码」恢复。
+            </span>
+          </div>
+        )}
+
         {/* Inline test feedback */}
         {testResult && (
           <div
@@ -194,7 +302,7 @@ export function DriveCard({
       </div>
 
       {/* Footer actions */}
-      <div className="mt-5 flex items-center justify-between gap-2 border-t border-border-subtle pt-3">
+      <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-3">
         <Button
           variant="secondary"
           size="sm"
@@ -207,14 +315,41 @@ export function DriveCard({
 
         {!isMock && (
           <div className="flex items-center gap-1">
-            <Button
-              variant="ghost"
-              size="sm"
-              icon={<Pencil className="h-3.5 w-3.5" strokeWidth={1.75} />}
-              onClick={onEdit}
-            >
-              编辑
-            </Button>
+            {is115 && (
+              <Button
+                variant={needsReauth || expiringSoon ? 'secondary' : 'ghost'}
+                size="sm"
+                icon={<QrCode className="h-3.5 w-3.5" strokeWidth={1.75} />}
+                className={
+                  needsReauth || expiringSoon
+                    ? 'border-accent-border text-accent-text hover:bg-accent-soft'
+                    : undefined
+                }
+                onClick={onReauth}
+              >
+                重新扫码
+              </Button>
+            )}
+            {is115 ? (
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={`编辑 ${drive.name}`}
+                title="编辑网盘"
+                onClick={onEdit}
+              >
+                <Pencil className="h-3.5 w-3.5" strokeWidth={1.75} />
+              </Button>
+            ) : (
+              <Button
+                variant="ghost"
+                size="sm"
+                icon={<Pencil className="h-3.5 w-3.5" strokeWidth={1.75} />}
+                onClick={onEdit}
+              >
+                编辑
+              </Button>
+            )}
             <Button
               variant="ghost"
               size="icon-sm"

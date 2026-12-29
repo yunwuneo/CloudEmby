@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom';
-import { ArrowRight, ScanSearch } from 'lucide-react';
+import { ArrowRight, CalendarClock, FastForward, ScanSearch } from 'lucide-react';
 import type { ScanStatus, ScanTaskItem } from '../../types/admin';
 import { formatElapsed, formatRelativeTime, formatDateTime } from '../../lib/format';
 import { Badge, type BadgeVariant } from '../../components/ui/Badge';
@@ -75,18 +75,39 @@ export function RecentScansTable({ scans }: { scans: ScanTaskItem[] }) {
                       </div>
                     </TableCell>
                     <TableCell>
-                      <Badge variant={meta.variant} dot title={task.error_message ?? undefined}>
-                        {meta.label}
-                      </Badge>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Badge variant={meta.variant} dot title={task.error_message ?? undefined}>
+                          {meta.label}
+                        </Badge>
+                        {task.trigger_source === 'scheduled' ? (
+                          <Badge variant="info">
+                            <CalendarClock className="h-3 w-3" strokeWidth={1.75} />
+                            定时
+                          </Badge>
+                        ) : (
+                          <Badge variant="neutral">手动</Badge>
+                        )}
+                      </div>
                     </TableCell>
-                    <TableCell className="text-right font-mono text-[12px] text-ink-secondary tabular-nums whitespace-nowrap">
-                      <span>{task.scanned_dirs}</span>
-                      <span className="mx-1 text-ink-disabled">/</span>
-                      <span className={task.added_files > 0 ? 'text-status-ok-text' : ''}>
-                        +{task.added_files}
-                      </span>
-                      <span className="mx-1 text-ink-disabled">/</span>
-                      <span>~{task.updated_files}</span>
+                    <TableCell
+                      title={`扫描 ${task.scanned_dirs} 目录 · 增量跳过 ${task.skipped_dirs} 目录 · 新增 +${task.added_files} · 更新 ~${task.updated_files}`}
+                      className="text-right font-mono text-[12px] text-ink-secondary tabular-nums whitespace-nowrap"
+                    >
+                      <div>
+                        <span>{task.scanned_dirs}</span>
+                        <span className="mx-1 text-ink-disabled">/</span>
+                        <span className={task.added_files > 0 ? 'text-status-ok-text' : ''}>
+                          +{task.added_files}
+                        </span>
+                        <span className="mx-1 text-ink-disabled">/</span>
+                        <span>~{task.updated_files}</span>
+                      </div>
+                      {task.skipped_dirs > 0 && (
+                        <div className="mt-0.5 inline-flex items-center justify-end gap-0.5 text-[11px] text-accent-text">
+                          <FastForward className="h-3 w-3" strokeWidth={1.75} />
+                          跳过 {task.skipped_dirs} 目录
+                        </div>
+                      )}
                     </TableCell>
                     <TableCell className="text-right font-mono text-[12px] text-ink-muted tabular-nums whitespace-nowrap">
                       {formatElapsed(task.started_at, task.finished_at)}

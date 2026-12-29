@@ -48,6 +48,18 @@ class LibraryMount(Base, UUID32PrimaryKeyMixin):
     )
     root_external_id: Mapped[str] = mapped_column(Text, default="/", nullable=False)
     root_path: Mapped[str] = mapped_column(Text, default="/", nullable=False)
+    scan_mode: Mapped[str] = mapped_column(
+        String(16),
+        default="full",
+        server_default="full",
+        nullable=False,
+    )
+    scan_interval_minutes: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default="0",
+        nullable=False,
+    )
     last_scanned_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, nullable=False)
 

@@ -77,59 +77,91 @@ export function DashboardPage() {
                   to="/drives"
                   className="mt-2 text-[12.5px] font-medium text-accent-text hover:underline"
                 >
-                  前往添加 OpenList 网盘 →
+                  前往添加网盘 →
                 </Link>
               </div>
             ) : (
-              data.drives.slice(0, 5).map((drive) => (
-                <div
-                  key={drive.id}
-                  className="flex items-center justify-between gap-3 px-5 py-3"
-                >
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <span
-                      className={
-                        drive.is_enabled
-                          ? 'h-2 w-2 shrink-0 rounded-full bg-status-ok'
-                          : 'h-2 w-2 shrink-0 rounded-full bg-status-muted'
-                      }
-                      aria-hidden="true"
-                    />
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate text-[13px] font-medium text-ink-primary">
-                          {drive.name}
-                        </span>
-                        <Badge variant={drive.provider_type === 'openlist' ? 'info' : 'mono'}>
-                          {drive.provider_type === 'openlist' ? 'OpenList' : drive.provider_type === 'mock' ? 'Mock' : '115'}
-                        </Badge>
-                      </div>
-                      <div className="truncate font-mono text-[11.5px] text-ink-muted">
-                        {drive.provider_type === 'mock'
-                          ? '内置演示源 · 免配置'
-                          : formatHostFromUrl(drive.base_url)}
+              data.drives.slice(0, 5).map((drive) => {
+                const is115 = drive.provider_type === '115_open';
+                const dotClass = !drive.is_enabled
+                  ? 'bg-status-muted'
+                  : is115 && drive.auth_status === 'reauth_required'
+                    ? 'bg-status-danger'
+                    : is115 && drive.auth_status === 'expiring_soon'
+                      ? 'bg-status-warn'
+                      : 'bg-status-ok';
+                const dotTitle = !drive.is_enabled
+                  ? '已停用'
+                  : is115 && drive.auth_status === 'reauth_required'
+                    ? '需重新扫码'
+                    : is115 && drive.auth_status === 'expiring_soon'
+                      ? '凭证即将过期'
+                      : '正常启用';
+
+                return (
+                  <div
+                    key={drive.id}
+                    className="flex items-center justify-between gap-3 px-5 py-3"
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <span
+                        title={dotTitle}
+                        className={`h-2 w-2 shrink-0 rounded-full ${dotClass}`}
+                        aria-hidden="true"
+                      />
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="truncate text-[13px] font-medium text-ink-primary">
+                            {drive.name}
+                          </span>
+                          <Badge
+                            variant={
+                              drive.provider_type === 'openlist'
+                                ? 'info'
+                                : is115
+                                  ? 'accent'
+                                  : 'mono'
+                            }
+                          >
+                            {drive.provider_type === 'openlist'
+                              ? 'OpenList'
+                              : is115
+                                ? '115 开放平台'
+                                : 'Mock'}
+                          </Badge>
+                          {is115 && drive.auth_status === 'authorized' && (
+                            <Badge variant="ok" dot>
+                              已授权
+                            </Badge>
+                          )}
+                          {is115 && drive.auth_status === 'expiring_soon' && (
+                            <Badge variant="warn" dot>
+                              即将过期
+                            </Badge>
+                          )}
+                          {is115 && drive.auth_status === 'reauth_required' && (
+                            <Badge variant="danger" dot>
+                              需重新扫码
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="truncate font-mono text-[11.5px] text-ink-muted">
+                          {drive.provider_type === 'mock'
+                            ? '内置演示源 · 免配置'
+                            : is115
+                              ? `AppID ${drive.app_id_mask ?? '••••'}`
+                              : formatHostFromUrl(drive.base_url)}
+                        </div>
                       </div>
                     </div>
+                    <div className="shrink-0 text-right font-mono text-[11.5px] text-ink-muted tabular-nums">
+                      <div>{drive.rate_limit_qps.toFixed(1)} QPS</div>
+                      <div className="text-[11px]">{drive.mount_count} 个挂载</div>
+                    </div>
                   </div>
-                  <div className="shrink-0 text-right font-mono text-[11.5px] text-ink-muted tabular-nums">
-                    <div>{drive.rate_limit_qps.toFixed(1)} QPS</div>
-                    <div className="text-[11px]">{drive.mount_count} 个挂载</div>
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
-
-            {/* Phase 2 teaser row */}
-            <div className="flex items-center justify-between gap-3 bg-surface-subtle/40 px-5 py-2.5">
-              <div className="flex min-w-0 items-center gap-2.5">
-                <span
-                  className="h-2 w-2 shrink-0 rounded-full border border-ink-muted"
-                  aria-hidden="true"
-                />
-                <span className="truncate text-[12.5px] text-ink-muted">115 开放平台</span>
-              </div>
-              <Badge variant="mono">Phase 2</Badge>
-            </div>
           </div>
         </Card>
 

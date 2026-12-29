@@ -91,6 +91,7 @@ class Settings(BaseSettings):
     redirect_cache_ttl: int = Field(default=1200, ge=900, le=1800)
     cache_max_entries: int = Field(default=4096, ge=1)
     asset_cache_max_mb: int = Field(default=512, ge=16)
+    enable_scan_scheduler: bool = True
 
     @field_validator("secret_key", "admin_password", mode="before")
     @classmethod

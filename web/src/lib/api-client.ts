@@ -1,3 +1,28 @@
+import type {
+  Drive115AuthStartRequest,
+  Drive115AuthStartResponse,
+  Drive115AuthStatusResponse,
+  DriveBrowseResponse,
+  DriveCreateRequest,
+  DriveItem,
+  DriveListResponse,
+  DriveTestRequest,
+  DriveTestResponse,
+  DriveUpdateRequest,
+  LibraryCreateRequest,
+  LibraryItem,
+  LibraryListResponse,
+  LibraryScanResponse,
+  LibraryUpdateRequest,
+  MountCreateRequest,
+  MountItem,
+  MountUpdateRequest,
+  OkResponse,
+  ScanTaskItem,
+  ScanTaskListResponse,
+  ScanTriggerRequest,
+} from '../types/admin';
+
 export const ADMIN_TOKEN_KEY = 'cloudemby_admin_token';
 
 export class ApiError extends Error {
@@ -158,3 +183,70 @@ export function getErrorMessage(error: unknown, fallback = '操作失败，请�
   if (error instanceof Error && error.message) return error.message;
   return fallback;
 }
+
+export const api = {
+  drives: {
+    list: () => apiRequest<DriveListResponse>('/api/admin/drives'),
+    create: (payload: DriveCreateRequest) =>
+      apiRequest<DriveItem>('/api/admin/drives', { method: 'POST', body: payload }),
+    update: (driveId: string, payload: DriveUpdateRequest) =>
+      apiRequest<DriveItem>(`/api/admin/drives/${driveId}`, { method: 'PUT', body: payload }),
+    delete: (driveId: string) =>
+      apiRequest<void>(`/api/admin/drives/${driveId}`, { method: 'DELETE' }),
+    test: (payload: DriveTestRequest) =>
+      apiRequest<DriveTestResponse>('/api/admin/drives/test', { method: 'POST', body: payload }),
+    testById: (driveId: string) =>
+      apiRequest<DriveTestResponse>(`/api/admin/drives/${driveId}/test`, { method: 'POST' }),
+    browse: (driveId: string, path: string, externalId?: string) =>
+      apiRequest<DriveBrowseResponse>(
+        `/api/admin/drives/${driveId}/browse${buildQuery({ path, external_id: externalId })}`,
+      ),
+    start115Auth: (payload: Drive115AuthStartRequest) =>
+      apiRequest<Drive115AuthStartResponse>('/api/admin/drives/115/auth/start', {
+        method: 'POST',
+        body: payload,
+      }),
+    poll115AuthStatus: (sessionId: string) =>
+      apiRequest<Drive115AuthStatusResponse>(
+        `/api/admin/drives/115/auth/sessions/${encodeURIComponent(sessionId)}/status`,
+      ),
+    cancel115Auth: (sessionId: string) =>
+      apiRequest<OkResponse>(
+        `/api/admin/drives/115/auth/sessions/${encodeURIComponent(sessionId)}`,
+        { method: 'DELETE' },
+      ),
+  },
+  libraries: {
+    list: () => apiRequest<LibraryListResponse>('/api/admin/libraries'),
+    create: (payload: LibraryCreateRequest) =>
+      apiRequest<LibraryItem>('/api/admin/libraries', { method: 'POST', body: payload }),
+    update: (libraryId: string, payload: LibraryUpdateRequest) =>
+      apiRequest<LibraryItem>(`/api/admin/libraries/${libraryId}`, { method: 'PUT', body: payload }),
+    delete: (libraryId: string) =>
+      apiRequest<void>(`/api/admin/libraries/${libraryId}`, { method: 'DELETE' }),
+    createMount: (libraryId: string, payload: MountCreateRequest) =>
+      apiRequest<MountItem>(`/api/admin/libraries/${libraryId}/mounts`, {
+        method: 'POST',
+        body: payload,
+      }),
+    updateMount: (mountId: string, payload: MountUpdateRequest) =>
+      apiRequest<MountItem>(`/api/admin/mounts/${mountId}`, {
+        method: 'PATCH',
+        body: payload,
+      }),
+    deleteMount: (mountId: string) =>
+      apiRequest<void>(`/api/admin/mounts/${mountId}`, { method: 'DELETE' }),
+    triggerMountScan: (mountId: string, payload?: ScanTriggerRequest) =>
+      apiRequest<ScanTaskItem>(`/api/admin/mounts/${mountId}/scan`, {
+        method: 'POST',
+        ...(payload ? { body: payload } : {}),
+      }),
+    triggerLibraryScan: (libraryId: string, payload?: ScanTriggerRequest) =>
+      apiRequest<LibraryScanResponse>(`/api/admin/libraries/${libraryId}/scan`, {
+        method: 'POST',
+        ...(payload ? { body: payload } : {}),
+      }),
+    listScanTasks: (limit = 30) =>
+      apiRequest<ScanTaskListResponse>(`/api/admin/scan-tasks${buildQuery({ limit })}`),
+  },
+};

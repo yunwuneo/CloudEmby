@@ -452,11 +452,11 @@ async def test_scanner_service_openlist_e2e_soft_unavailable_and_recovery(tmp_pa
             assert item is not None and item.is_available is True  # 4K still available
             assert ps is not None and ps.position_ticks == 12_340_000_000
 
-        # Scan 3: 1080p file returns -> restored available, progress preserved
+        # Scan 3: 1080p file returns -> restored available, unchanged 4K skipped, progress preserved
         state["include_1080p"] = True
         r3 = await scanner.scan_mount(mount_id)
         assert r3.status == "succeeded"
-        assert r3.updated_files == 2
+        assert r3.updated_files == 1
 
         async with session_factory() as session:
             f1080 = await session.scalar(

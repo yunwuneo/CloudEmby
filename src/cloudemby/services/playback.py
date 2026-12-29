@@ -16,7 +16,11 @@ from cloudemby.db.models.drive import DriveAccount
 from cloudemby.db.models.media import MediaFile
 from cloudemby.db.models.play_state import UserPlayState
 from cloudemby.providers.base import DriveError, DriveFileRef
-from cloudemby.providers.factory import DriveAccountSnapshot, create_provider
+from cloudemby.providers.factory import (
+    DriveAccountSnapshot,
+    create_managed_provider,
+    create_provider,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -174,19 +178,13 @@ class PlaybackService:
 
             account_snapshot = DriveAccountSnapshot.from_account(account)
 
-        async def _persist_creds(updated: dict[str, Any]) -> None:
-            async with self._session_factory() as cred_session:
-                acc = await cred_session.get(DriveAccount, account_id)
-                if acc is not None:
-                    acc.encrypted_credentials = self._cipher.encrypt_json(updated)
-                    await cred_session.commit()
-
         async def _fetch_upstream() -> str:
-            provider = create_provider(
-                account_snapshot,
+            provider = await create_managed_provider(
+                self._session_factory,
                 self._cipher,
+                account_snapshot,
                 mock_stream_url=self._mock_stream_url,
-                on_credentials_updated=_persist_creds,
+                _provider_builder=create_provider,
             )
             try:
                 result = await provider.get_direct_url(file_ref, user_agent=sanitized_ua)

@@ -1,12 +1,16 @@
-"""Rate-limited library mount scanner with unlocked network I/O and short DB transactions."""
+"""Rate-limited library mount scanner with incremental pruning and short DB transactions."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import posixpath
+import re
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -18,8 +22,9 @@ from cloudemby.db.models.drive import DriveAccount, DriveDirectory
 from cloudemby.db.models.library import Library, LibraryMount
 from cloudemby.db.models.media import MediaFile, MediaItem, MediaSubtitle
 from cloudemby.db.models.scan import ScanTask
+from cloudemby.db.models.scrape import ScrapeDirectoryCache
 from cloudemby.providers.base import CloudDriveProvider, DriveDirRef, DriveEntry
-from cloudemby.providers.factory import create_provider
+from cloudemby.providers.factory import create_managed_provider
 from cloudemby.scanner.parser import (
     is_subtitle_file,
     is_video_file,
@@ -32,6 +37,20 @@ logger = logging.getLogger(__name__)
 
 MAX_SCAN_DEPTH = 20
 MAX_SCAN_DIRS = 10_000
+_PRUNE_SAFETY_MARGIN = timedelta(seconds=60)
+_TMDB_TAG_RE = re.compile(r"(?:\{|\[)tmdb(?:id)?[-=:](\d+)(?:\}|\])", re.IGNORECASE)
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _same_optional_dt(a: datetime | None, b: datetime | None) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    return _ensure_utc(a).replace(microsecond=0) == _ensure_utc(b).replace(microsecond=0)
 
 
 @dataclass(slots=True, frozen=True)
@@ -46,6 +65,15 @@ class ScanResult:
     updated_files: int
     unavailable_files: int
     error_message: str | None = None
+    skipped_dirs: int = 0
+
+
+@dataclass(slots=True, frozen=True)
+class _CachedDirMeta:
+    external_dir_id_hash: str
+    dir_path: str
+    remote_mtime: datetime | None
+    last_scanned_at: datetime
 
 
 @dataclass(slots=True)
@@ -53,6 +81,10 @@ class _CollectedMountSnapshot:
     dirs: list[DriveEntry]
     videos: list[DriveEntry]
     subtitles_by_dir: dict[str, list[DriveEntry]]
+    nfo_by_dir: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    skipped_dir_paths: set[str] = field(default_factory=set)
+    skipped_dirs: int = 0
+    truncated: bool = False
 
 
 class ScannerService:
@@ -70,6 +102,20 @@ class ScannerService:
         self._mock_stream_url = mock_stream_url
         self._mount_locks: dict[str, asyncio.Lock] = {}
         self._reserved_mounts: set[str] = set()
+
+    @property
+    def cipher(self) -> CredentialCipher:
+        return self._cipher
+
+    def forget_mount(self, library_mount_id: str) -> None:
+        """Remove an idle mount lock entry when a mount or drive is deleted."""
+        lock = self._mount_locks.get(library_mount_id)
+        if (
+            lock is not None
+            and not lock.locked()
+            and library_mount_id not in self._reserved_mounts
+        ):
+            self._mount_locks.pop(library_mount_id, None)
 
     def _get_mount_lock(self, mount_id: str) -> asyncio.Lock:
         lock = self._mount_locks.get(mount_id)
@@ -120,9 +166,16 @@ class ScannerService:
         library_mount_id: str,
         *,
         existing_task_id: str | None = None,
+        scan_mode: str | None = None,
+        trigger_source: str = "manual",
         _reserved: bool = False,
     ) -> ScanResult:
         """Scan a single LibraryMount with atomic reservation and mutual exclusion."""
+        if scan_mode is not None and scan_mode not in {"full", "incremental"}:
+            raise ValueError(f"Unsupported scan_mode: {scan_mode!r}")
+        if trigger_source not in {"manual", "scheduled"}:
+            raise ValueError(f"Unsupported trigger_source: {trigger_source!r}")
+
         lock = self._get_mount_lock(library_mount_id)
         if not _reserved and not self.try_reserve_mount(library_mount_id):
             raise RuntimeError(f"Mount {library_mount_id} is already being scanned")
@@ -132,6 +185,8 @@ class ScannerService:
                 return await self._scan_mount_locked(
                     library_mount_id,
                     existing_task_id=existing_task_id,
+                    scan_mode=scan_mode,
+                    trigger_source=trigger_source,
                 )
         finally:
             self._reserved_mounts.discard(library_mount_id)
@@ -146,9 +201,13 @@ class ScannerService:
         library_mount_id: str,
         *,
         existing_task_id: str | None = None,
+        scan_mode: str | None = None,
+        trigger_source: str = "manual",
     ) -> ScanResult:
         task_id: str | None = existing_task_id
-        # Phase 1: short DB read to load mount, library, account & create ScanTask
+        cached_dirs_by_ext_hash: dict[str, _CachedDirMeta] = {}
+        cached_dir_paths: set[str] = set()
+        # Phase 1: short DB read to load mount, library, account & create/update ScanTask
         try:
             async with self._session_factory() as session:
                 mount = await session.get(LibraryMount, library_mount_id)
@@ -164,38 +223,65 @@ class ScannerService:
                 task: ScanTask | None = None
                 if existing_task_id:
                     task = await session.get(ScanTask, existing_task_id)
+
+                effective_scan_mode = (
+                    scan_mode
+                    or (task.scan_mode if task is not None else None)
+                    or mount.scan_mode
+                    or "full"
+                )
+                if effective_scan_mode not in {"full", "incremental"}:
+                    effective_scan_mode = "full"
+
                 if task is None:
                     task = ScanTask(
                         library_mount_id=mount.id,
                         status="running",
+                        scan_mode=effective_scan_mode,
+                        trigger_source=trigger_source,
+                        skipped_dirs=0,
                         started_at=utcnow(),
                     )
                     session.add(task)
                 else:
                     task.status = "running"
+                    task.scan_mode = effective_scan_mode
+                    task.skipped_dirs = 0
                     task.started_at = utcnow()
                     task.error_message = None
                 await session.commit()
                 task_id = task.id
                 root_ext_id = mount.root_external_id
                 root_path = normalize_drive_path(mount.root_path)
+                mount_last_scanned_at = mount.last_scanned_at
                 collection_type = library.collection_type
                 library_id = library.id
                 account_id = account.id
                 provider_type = account.provider_type
 
-                async def _persist_creds(updated: dict[str, object]) -> None:
-                    async with self._session_factory() as cred_session:
-                        acc = await cred_session.get(DriveAccount, account_id)
-                        if acc is not None:
-                            acc.encrypted_credentials = self._cipher.encrypt_json(updated)
-                            await cred_session.commit()
+                if effective_scan_mode == "incremental" and mount_last_scanned_at is not None:
+                    dir_rows = (
+                        await session.scalars(
+                            select(DriveDirectory).where(
+                                DriveDirectory.library_mount_id == library_mount_id
+                            )
+                        )
+                    ).all()
+                    for row in dir_rows:
+                        norm_p = normalize_drive_path(row.dir_path)
+                        cached_dirs_by_ext_hash[row.external_dir_id_hash] = _CachedDirMeta(
+                            external_dir_id_hash=row.external_dir_id_hash,
+                            dir_path=norm_p,
+                            remote_mtime=row.remote_mtime,
+                            last_scanned_at=row.last_scanned_at,
+                        )
+                        cached_dir_paths.add(norm_p)
 
-                provider = create_provider(
-                    account,
+                provider = await create_managed_provider(
+                    self._session_factory,
                     self._cipher,
+                    account,
                     mock_stream_url=self._mock_stream_url,
-                    on_credentials_updated=_persist_creds,
                 )
         except BaseException as exc:
             if task_id:
@@ -211,7 +297,15 @@ class ScannerService:
         # Phase 2: unlocked remote traversal
         try:
             try:
-                snapshot = await self._crawl_remote(provider, root_ext_id, root_path)
+                snapshot = await self._crawl_remote(
+                    provider,
+                    root_ext_id,
+                    root_path,
+                    scan_mode=effective_scan_mode,
+                    mount_last_scanned_at=mount_last_scanned_at,
+                    cached_dirs_by_ext_hash=cached_dirs_by_ext_hash,
+                    cached_dir_paths=cached_dir_paths,
+                )
             finally:
                 await provider.aclose()
         except asyncio.CancelledError:
@@ -241,6 +335,7 @@ class ScannerService:
                 updated_files=0,
                 unavailable_files=0,
                 error_message=str(exc),
+                skipped_dirs=0,
             )
 
         # Phase 3: short DB write transaction for batch upsert + soft-unavailability
@@ -262,6 +357,7 @@ class ScannerService:
                 if task is not None:
                     task.status = "succeeded"
                     task.scanned_dirs = len(snapshot.dirs)
+                    task.skipped_dirs = snapshot.skipped_dirs
                     task.added_files = added
                     task.updated_files = updated
                     task.unavailable_files = unavailable
@@ -275,6 +371,7 @@ class ScannerService:
                 added_files=added,
                 updated_files=updated,
                 unavailable_files=unavailable,
+                skipped_dirs=snapshot.skipped_dirs,
             )
         except asyncio.CancelledError:
             if task_id:
@@ -303,15 +400,55 @@ class ScannerService:
                 updated_files=0,
                 unavailable_files=0,
                 error_message=str(exc),
+                skipped_dirs=snapshot.skipped_dirs,
             )
+
+    @staticmethod
+    def _can_prune_leaf_dir(
+        *,
+        entry: DriveEntry,
+        entry_path: str,
+        norm_root: str,
+        scan_mode: str,
+        supports_pruning: bool,
+        mount_last_scanned_at: datetime | None,
+        cached_dirs_by_ext_hash: dict[str, _CachedDirMeta],
+        cached_dir_paths: set[str],
+    ) -> bool:
+        if scan_mode != "incremental" or not supports_pruning:
+            return False
+        if mount_last_scanned_at is None or entry_path == norm_root:
+            return False
+        ext_hash = sha256_hex(entry.external_id)
+        cached = cached_dirs_by_ext_hash.get(ext_hash)
+        if cached is None or cached.dir_path != entry_path:
+            return False
+        if cached.remote_mtime is None or entry.modified_at is None:
+            return False
+        if not _same_optional_dt(cached.remote_mtime, entry.modified_at):
+            return False
+        remote_utc = _ensure_utc(entry.modified_at)
+        oldest_scan_ts = min(
+            _ensure_utc(mount_last_scanned_at),
+            _ensure_utc(cached.last_scanned_at),
+        )
+        if oldest_scan_ts <= remote_utc + _PRUNE_SAFETY_MARGIN:
+            return False
+        prefix = entry_path + "/"
+        return not any(p.startswith(prefix) for p in cached_dir_paths)
 
     async def _crawl_remote(
         self,
         provider: CloudDriveProvider,
         root_external_id: str,
         root_path: str,
+        *,
+        scan_mode: str = "full",
+        mount_last_scanned_at: datetime | None = None,
+        cached_dirs_by_ext_hash: dict[str, _CachedDirMeta] | None = None,
+        cached_dir_paths: set[str] | None = None,
     ) -> _CollectedMountSnapshot:
-        """Breadth-first traversal with depth, dir-count, root-prefix, and cycle guards."""
+        """Breadth-first traversal with depth, dir-count, root-prefix, pruning, and cycle guards."""
         norm_root = normalize_drive_path(root_path)
         root_ref = DriveDirRef(external_id=root_external_id or norm_root, path=norm_root)
         queue: deque[tuple[DriveDirRef, int]] = deque([(root_ref, 0)])
@@ -332,6 +469,14 @@ class ScannerService:
         ]
         collected_videos: list[DriveEntry] = []
         subtitles_by_dir: dict[str, list[DriveEntry]] = defaultdict(list)
+        nfo_by_dir: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        skipped_dir_paths: set[str] = set()
+        skipped_dirs = 0
+        truncated = False
+
+        supports_pruning = bool(getattr(provider, "supports_dir_mtime_pruning", False))
+        dir_cache_map = cached_dirs_by_ext_hash or {}
+        known_dir_paths = cached_dir_paths or set()
 
         while queue:
             current, depth = queue.popleft()
@@ -358,6 +503,7 @@ class ScannerService:
                     MAX_SCAN_DIRS,
                     norm_curr,
                 )
+                truncated = True
                 break
 
             visited_paths.add(norm_curr)
@@ -394,12 +540,26 @@ class ScannerService:
                             entry_path,
                         )
                         continue
+                    if self._can_prune_leaf_dir(
+                        entry=entry,
+                        entry_path=entry_path,
+                        norm_root=norm_root,
+                        scan_mode=scan_mode,
+                        supports_pruning=supports_pruning,
+                        mount_last_scanned_at=mount_last_scanned_at,
+                        cached_dirs_by_ext_hash=dir_cache_map,
+                        cached_dir_paths=known_dir_paths,
+                    ):
+                        skipped_dir_paths.add(entry_path)
+                        skipped_dirs += 1
+                        continue
                     if len(collected_dirs) >= MAX_SCAN_DIRS:
                         logger.warning(
                             "Reached MAX_SCAN_DIRS (%d); skipping directory %s",
                             MAX_SCAN_DIRS,
                             entry_path,
                         )
+                        truncated = True
                         continue
                     if entry.external_id != entry_path:
                         queued_dir_ids.add(entry.external_id)
@@ -421,11 +581,31 @@ class ScannerService:
                 elif is_subtitle_file(entry.name):
                     dir_path = parent_drive_path(entry_path)
                     subtitles_by_dir[dir_path].append(entry)
+                elif entry.name.lower().endswith(".nfo"):
+                    dir_path = parent_drive_path(entry_path)
+                    nfo_by_dir[dir_path].append(
+                        {
+                            "external_id": entry.external_id,
+                            "name": entry.name,
+                            "path": entry_path,
+                            "size": entry.size,
+                            "pick_code": entry.pick_code,
+                            "modified_at": (
+                                _ensure_utc(entry.modified_at).strftime("%Y-%m-%dT%H:%M:%SZ")
+                                if entry.modified_at is not None
+                                else None
+                            ),
+                        }
+                    )
 
         return _CollectedMountSnapshot(
             dirs=collected_dirs,
             videos=collected_videos,
             subtitles_by_dir=dict(subtitles_by_dir),
+            nfo_by_dir=dict(nfo_by_dir),
+            skipped_dir_paths=skipped_dir_paths,
+            skipped_dirs=skipped_dirs,
+            truncated=truncated,
         )
 
     async def _persist_snapshot(
@@ -463,6 +643,9 @@ class ScannerService:
                     continue
                 seen_dir_hashes.add(dir_hash)
                 norm_dir_path = normalize_drive_path(d.path)
+                dir_path_hash = sha256_hex(norm_dir_path)
+                nfo_entries = snapshot.nfo_by_dir.get(norm_dir_path)
+                nfo_json = json.dumps(nfo_entries, ensure_ascii=False) if nfo_entries else None
                 existing_dir = dir_by_hash.get(dir_hash)
                 if existing_dir is None:
                     new_dir = DriveDirectory(
@@ -471,6 +654,8 @@ class ScannerService:
                         external_dir_id=d.external_id,
                         external_dir_id_hash=dir_hash,
                         dir_path=norm_dir_path,
+                        dir_path_hash=dir_path_hash,
+                        nfo_files_json=nfo_json,
                         remote_mtime=d.modified_at,
                         last_scanned_at=now,
                     )
@@ -479,17 +664,38 @@ class ScannerService:
                 else:
                     existing_dir.library_mount_id = library_mount_id
                     existing_dir.dir_path = norm_dir_path
+                    existing_dir.dir_path_hash = dir_path_hash
+                    existing_dir.nfo_files_json = nfo_json
                     existing_dir.remote_mtime = d.modified_at
                     existing_dir.last_scanned_at = now
 
-            # 2. Preload existing MediaItems for this library into lookup cache
+            if not snapshot.truncated:
+                stale_dir_ids = [
+                    row.id
+                    for row in existing_dir_rows
+                    if row.library_mount_id == library_mount_id
+                    and row.external_dir_id_hash not in seen_dir_hashes
+                    and normalize_drive_path(row.dir_path) not in snapshot.skipped_dir_paths
+                ]
+                if stale_dir_ids:
+                    await session.execute(
+                        delete(DriveDirectory).where(DriveDirectory.id.in_(stale_dir_ids))
+                    )
+
+            # 2. Preload existing MediaItems & ScrapeDirectoryCache for this library/drive
             existing_items = (
                 await session.scalars(
                     select(MediaItem).where(MediaItem.library_id == library_id)
                 )
             ).all()
+            items_by_id: dict[str, MediaItem] = {item.id: item for item in existing_items}
             item_by_key: dict[tuple[str, str], MediaItem] = {
                 (item.item_type, item.match_key): item for item in existing_items
+            }
+            item_by_tmdb: dict[tuple[str, int], MediaItem] = {
+                (item.item_type, item.tmdb_id): item
+                for item in existing_items
+                if item.tmdb_id is not None and item.item_type in {"Movie", "Series"}
             }
             season_by_series_num: dict[tuple[str, int], MediaItem] = {
                 (item.series_id, item.season_number): item
@@ -505,6 +711,17 @@ class ScannerService:
                 and item.series_id is not None
                 and item.season_number is not None
                 and item.episode_number is not None
+            }
+
+            scrape_cache_rows = (
+                await session.scalars(
+                    select(ScrapeDirectoryCache).where(
+                        ScrapeDirectoryCache.drive_account_id == drive_account_id
+                    )
+                )
+            ).all()
+            scrape_cache_by_hash: dict[str, ScrapeDirectoryCache] = {
+                row.dir_path_hash: row for row in scrape_cache_rows
             }
 
             async def _get_or_create_movie(
@@ -531,41 +748,19 @@ class ScannerService:
                     session.add(item)
                     await session.flush()
                     item_by_key[key] = item
+                    items_by_id[item.id] = item
                 else:
                     item.is_available = True
                 return item
 
-            async def _get_or_create_episode(
+            async def _get_or_create_season_and_episode(
                 *,
-                series_match_key: str,
-                series_title: str,
-                series_year: int | None,
+                series: MediaItem,
                 season_num: int,
                 episode_num: int,
                 episode_title: str,
             ) -> MediaItem:
-                # Series
-                s_key = ("Series", series_match_key)
-                series = item_by_key.get(s_key)
-                if series is None:
-                    series = MediaItem(
-                        library_id=library_id,
-                        item_type="Series",
-                        match_key=series_match_key,
-                        match_source="filename",
-                        is_available=True,
-                        title=series_title,
-                        sort_title=series_title.lower(),
-                        year=series_year,
-                        runtime_source="none",
-                        date_added=now,
-                    )
-                    session.add(series)
-                    await session.flush()
-                    item_by_key[s_key] = series
-                else:
-                    series.is_available = True
-
+                series.is_available = True
                 # Season
                 season_key = (series.id, season_num)
                 season = season_by_series_num.get(season_key)
@@ -588,6 +783,7 @@ class ScannerService:
                     session.add(season)
                     await session.flush()
                     item_by_key[("Season", season_mk)] = season
+                    items_by_id[season.id] = season
                     season_by_series_num[season_key] = season
                 else:
                     season.is_available = True
@@ -615,10 +811,49 @@ class ScannerService:
                     session.add(ep)
                     await session.flush()
                     item_by_key[("Episode", ep_mk)] = ep
+                    items_by_id[ep.id] = ep
                     episode_by_series_se[ep_key] = ep
                 else:
                     ep.is_available = True
                 return ep
+
+            async def _get_or_create_episode(
+                *,
+                series_match_key: str,
+                series_title: str,
+                series_year: int | None,
+                season_num: int,
+                episode_num: int,
+                episode_title: str,
+                resolved_series: MediaItem | None = None,
+            ) -> MediaItem:
+                series = resolved_series
+                if series is None:
+                    s_key = ("Series", series_match_key)
+                    series = item_by_key.get(s_key)
+                    if series is None:
+                        series = MediaItem(
+                            library_id=library_id,
+                            item_type="Series",
+                            match_key=series_match_key,
+                            match_source="filename",
+                            is_available=True,
+                            title=series_title,
+                            sort_title=series_title.lower(),
+                            year=series_year,
+                            runtime_source="none",
+                            date_added=now,
+                        )
+                        session.add(series)
+                        await session.flush()
+                        item_by_key[s_key] = series
+                        items_by_id[series.id] = series
+                return await _get_or_create_season_and_episode(
+                    series=series,
+                    season_num=season_num,
+                    episode_num=episode_num,
+                    episode_title=episode_title,
+                )
 
             # 3. Upsert MediaFiles & synchronize external subtitles
             seen_hashes: set[str] = set()
@@ -631,6 +866,15 @@ class ScannerService:
             file_by_hash: dict[str, MediaFile] = {
                 mf.external_file_id_hash: mf for mf in existing_files
             }
+            sibling_series_by_dir: dict[str, str] = {}
+            for mf in existing_files:
+                if mf.media_item_id and mf.media_item_id in items_by_id:
+                    linked = items_by_id[mf.media_item_id]
+                    if linked.item_type == "Episode" and linked.series_id:
+                        sibling_series_by_dir[normalize_drive_path(mf.parent_dir_path)] = (
+                            linked.series_id
+                        )
+
             existing_subs_by_file: dict[str, dict[str, MediaSubtitle]] = defaultdict(dict)
             if existing_files:
                 file_ids = [mf.id for mf in existing_files]
@@ -645,6 +889,76 @@ class ScannerService:
                 for s in sub_rows:
                     existing_subs_by_file[s.media_file_id][s.external_file_id_hash] = s
 
+            def _resolve_existing_media_item(
+                mf: MediaFile | None,
+                *,
+                parsed_item_type: str,
+                parsed_season: int | None,
+                parsed_episode: int | None,
+            ) -> MediaItem | None:
+                if mf is None or mf.media_item_id is None:
+                    return None
+                existing_item = items_by_id.get(mf.media_item_id)
+                if existing_item is None:
+                    return None
+                if parsed_item_type == "Movie" and existing_item.item_type == "Movie":
+                    existing_item.is_available = True
+                    return existing_item
+                if parsed_item_type == "Episode" and existing_item.item_type == "Episode":
+                    s_num = parsed_season or 1
+                    e_num = parsed_episode or 1
+                    if (
+                        existing_item.season_number == s_num
+                        and existing_item.episode_number == e_num
+                    ):
+                        existing_item.is_available = True
+                        if existing_item.parent_id and existing_item.parent_id in items_by_id:
+                            items_by_id[existing_item.parent_id].is_available = True
+                        if existing_item.series_id and existing_item.series_id in items_by_id:
+                            items_by_id[existing_item.series_id].is_available = True
+                        return existing_item
+                return None
+
+            def _lookup_hinted_item(
+                norm_path: str, dir_path: str, target_type: str
+            ) -> MediaItem | None:
+                # 1) Explicit {tmdb-123} / [tmdbid=123] path tag
+                m_tmdb = _TMDB_TAG_RE.search(norm_path)
+                if m_tmdb:
+                    hint_id = int(m_tmdb.group(1))
+                    found = item_by_tmdb.get((target_type, hint_id)) or item_by_key.get(
+                        (target_type, f"tmdb:{hint_id}")
+                    )
+                    if found is not None:
+                        return found
+
+                # 2) Directory-level scrape cache (and parent dir for TV season folder)
+                dir_candidates = [dir_path]
+                if target_type == "Series":
+                    parent_dir = parent_drive_path(dir_path)
+                    if parent_dir != dir_path:
+                        dir_candidates.append(parent_dir)
+                for cand_dir in dir_candidates:
+                    cache_row = scrape_cache_by_hash.get(sha256_hex(cand_dir))
+                    if (
+                        cache_row is not None
+                        and cache_row.tmdb_id is not None
+                        and cache_row.scope_type != "mixed_directory"
+                    ):
+                        found = item_by_tmdb.get((target_type, cache_row.tmdb_id)) or (
+                            item_by_key.get((target_type, f"tmdb:{cache_row.tmdb_id}"))
+                        )
+                        if found is not None:
+                            return found
+
+                # 3) Sibling file's series in same directory
+                if target_type == "Series":
+                    sib_series_id = sibling_series_by_dir.get(dir_path)
+                    if sib_series_id and sib_series_id in items_by_id:
+                        return items_by_id[sib_series_id]
+
+                return None
+
             for video in snapshot.videos:
                 norm_path = normalize_drive_path(video.path)
                 dir_path = parent_drive_path(norm_path)
@@ -656,23 +970,43 @@ class ScannerService:
                     collection_type=collection_type,
                     mount_root=mount_root,
                 )
-                if parsed.item_type == "Episode":
-                    item = await _get_or_create_episode(
-                        series_match_key=parsed.match_key,
-                        series_title=parsed.series_title or parsed.title,
-                        series_year=parsed.series_year,
-                        season_num=parsed.season or 1,
-                        episode_num=parsed.episode or 1,
-                        episode_title=parsed.title,
-                    )
-                else:
-                    item = await _get_or_create_movie(
-                        match_key=parsed.match_key,
-                        title=parsed.title,
-                        year=parsed.year,
-                    )
 
+                # Blocker-2 fix: check existing MediaFile first to avoid ghost duplicate items
+                # when Phase 3 has upgraded MediaItem.match_key to `tmdb:{id}`.
                 mf = file_by_hash.get(ext_hash)
+                item = _resolve_existing_media_item(
+                    mf,
+                    parsed_item_type=parsed.item_type,
+                    parsed_season=parsed.season,
+                    parsed_episode=parsed.episode,
+                )
+                if item is None:
+                    if parsed.item_type == "Episode":
+                        hinted_series = _lookup_hinted_item(norm_path, dir_path, "Series")
+                        item = await _get_or_create_episode(
+                            series_match_key=parsed.match_key,
+                            series_title=parsed.series_title or parsed.title,
+                            series_year=parsed.series_year,
+                            season_num=parsed.season or 1,
+                            episode_num=parsed.episode or 1,
+                            episode_title=parsed.title,
+                            resolved_series=hinted_series,
+                        )
+                    else:
+                        hinted_movie = _lookup_hinted_item(norm_path, dir_path, "Movie")
+                        if hinted_movie is not None:
+                            hinted_movie.is_available = True
+                            item = hinted_movie
+                        else:
+                            item = await _get_or_create_movie(
+                                match_key=parsed.match_key,
+                                title=parsed.title,
+                                year=parsed.year,
+                            )
+
+                if item.item_type == "Episode" and item.series_id:
+                    sibling_series_by_dir[dir_path] = item.series_id
+
                 if mf is None:
                     mf = MediaFile(
                         media_item_id=item.id,
@@ -700,28 +1034,48 @@ class ScannerService:
                     file_by_hash[ext_hash] = mf
                     added_count += 1
                 else:
-                    mf.library_mount_id = library_mount_id
-                    if mf.media_item_id is None:
-                        mf.media_item_id = item.id
-                    elif mf.media_item_id != item.id:
-                        old_item = await session.get(MediaItem, mf.media_item_id)
-                        if old_item is None or old_item.library_id != library_id:
-                            if old_item is not None:
-                                affected_lib_ids.add(old_item.library_id)
-                            mf.media_item_id = item.id
-                    mf.pick_code = video.pick_code
-                    mf.file_name = video.name
-                    mf.file_path = norm_path
-                    mf.parent_dir_path = dir_path
-                    mf.file_size = video.size
-                    mf.container = parsed.container
-                    mf.resolution = parsed.resolution
-                    mf.video_codec = parsed.video_codec
-                    mf.audio_codec = parsed.audio_codec
-                    mf.hdr_type = parsed.hdr_type
-                    mf.remote_mtime = video.modified_at
-                    mf.is_available = True
-                    updated_count += 1
+                    if mf.media_item_id is not None and mf.media_item_id != item.id:
+                        old_item = items_by_id.get(mf.media_item_id) or await session.get(
+                            MediaItem, mf.media_item_id
+                        )
+                        if old_item is not None and old_item.library_id != library_id:
+                            affected_lib_ids.add(old_item.library_id)
+                    target_item_id = item.id
+
+                    unchanged = (
+                        mf.library_mount_id == library_mount_id
+                        and mf.media_item_id == target_item_id
+                        and mf.drive_type == drive_type
+                        and mf.pick_code == video.pick_code
+                        and mf.file_name == video.name
+                        and mf.file_path == norm_path
+                        and mf.parent_dir_path == dir_path
+                        and int(mf.file_size or 0) == int(video.size or 0)
+                        and mf.container == parsed.container
+                        and mf.resolution == parsed.resolution
+                        and mf.video_codec == parsed.video_codec
+                        and mf.audio_codec == parsed.audio_codec
+                        and mf.hdr_type == parsed.hdr_type
+                        and _same_optional_dt(mf.remote_mtime, video.modified_at)
+                        and mf.is_available is True
+                    )
+                    if not unchanged:
+                        mf.library_mount_id = library_mount_id
+                        mf.media_item_id = target_item_id
+                        mf.drive_type = drive_type
+                        mf.pick_code = video.pick_code
+                        mf.file_name = video.name
+                        mf.file_path = norm_path
+                        mf.parent_dir_path = dir_path
+                        mf.file_size = video.size
+                        mf.container = parsed.container
+                        mf.resolution = parsed.resolution
+                        mf.video_codec = parsed.video_codec
+                        mf.audio_codec = parsed.audio_codec
+                        mf.hdr_type = parsed.hdr_type
+                        mf.remote_mtime = video.modified_at
+                        mf.is_available = True
+                        updated_count += 1
 
                 # Pair & synchronize sidecar subtitles in same directory (including deletions)
                 dir_subs = snapshot.subtitles_by_dir.get(dir_path, [])
@@ -776,14 +1130,18 @@ class ScannerService:
                         existing_sub_map.pop(h, None)
 
             # 4. Soft-mark disappeared files in this mount as unavailable (NEVER delete progress)
-            for mf in existing_files:
-                if (
-                    mf.library_mount_id == library_mount_id
-                    and mf.external_file_id_hash not in seen_hashes
-                    and mf.is_available
-                ):
-                    mf.is_available = False
-                    unavailable_count += 1
+            # Exempt skipped directories and skip full-mount soft-offlining if truncated.
+            if not snapshot.truncated:
+                for mf in existing_files:
+                    if (
+                        mf.library_mount_id == library_mount_id
+                        and mf.external_file_id_hash not in seen_hashes
+                        and normalize_drive_path(mf.parent_dir_path)
+                        not in snapshot.skipped_dir_paths
+                        and mf.is_available
+                    ):
+                        mf.is_available = False
+                        unavailable_count += 1
 
             await session.flush()
 

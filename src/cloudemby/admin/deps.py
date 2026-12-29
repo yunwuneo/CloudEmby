@@ -53,21 +53,22 @@ def get_admin_auth_service(request: Request) -> AuthService:
 
 async def require_admin(
     request: Request,
-    session: AsyncSession = Depends(get_admin_db),
     auth_service: AuthService = Depends(get_admin_auth_service),
 ) -> AdminAuthContext:
-    """Require a valid admin-scoped token from Header only."""
+    """Require a valid admin-scoped token from Header only using a short-lived DB session."""
     token = extract_admin_token(request)
     if not token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="缺少管理员鉴权凭证（请通过 Authorization: Bearer 或 X-Admin-Token 提供）",
         )
-    verified = await auth_service.verify_token(
-        session,
-        token,
-        required_scope="admin",
-    )
+    factory = request.app.state.session_factory
+    async with factory() as session:
+        verified = await auth_service.verify_token(
+            session,
+            token,
+            required_scope="admin",
+        )
     if verified is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

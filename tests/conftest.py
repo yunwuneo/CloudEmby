@@ -49,6 +49,7 @@ def test_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Settings:
         redirect_cache_ttl=1200,
         cache_max_entries=128,
         asset_cache_max_mb=32,
+        enable_scan_scheduler=False,
     )
 
 

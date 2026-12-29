@@ -33,6 +33,8 @@ from cloudemby.db.session import create_async_engine_from_url
 from cloudemby.emby.fallback import emby_allowlist_fallback_router, emby_catchall_router
 from cloudemby.emby.routers import emby_router
 from cloudemby.emby.routing import mount_case_insensitive_routes
+from cloudemby.providers.drive115 import Drive115OAuthManager
+from cloudemby.scanner.scheduler import ScanScheduler
 from cloudemby.scanner.seed import seed_initial_data
 from cloudemby.scanner.service import ScannerService
 from cloudemby.services.assets import AssetProxyService
@@ -236,6 +238,7 @@ def create_app(
             cipher,
             mock_stream_url=runtime_settings.mock_stream_url,
         )
+        oauth_115_manager = Drive115OAuthManager()
 
         app.state.settings = runtime_settings
         app.state.cipher = cipher
@@ -246,7 +249,14 @@ def create_app(
         app.state.playback_service = playback_service
         app.state.asset_service = asset_service
         app.state.scanner_service = scanner_service
+        app.state.oauth_115_manager = oauth_115_manager
         app.state.background_tasks: set[asyncio.Task[Any]] = set()
+        scan_scheduler = ScanScheduler(
+            session_factory,
+            scanner_service,
+            background_tasks=app.state.background_tasks,
+        )
+        app.state.scan_scheduler = scan_scheduler
 
         recovered = await scanner_service.recover_stale_scan_tasks()
         if recovered:
@@ -273,9 +283,13 @@ def create_app(
             if persisted_mock_url is not None:
                 asset_service.set_mock_stream_url(persisted_mock_url)
 
+        if runtime_settings.enable_scan_scheduler:
+            scan_scheduler.start()
+
         try:
             yield
         finally:
+            await scan_scheduler.stop()
             pending = list(app.state.background_tasks)
             for task in pending:
                 task.cancel()

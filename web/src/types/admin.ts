@@ -62,12 +62,19 @@ export interface DashboardDriveSummary {
   name: string;
   provider_type: DriveProviderType;
   base_url: string;
+  app_id_mask: string | null;
+  auth_status: DriveAuthStatus | null;
   is_enabled: boolean;
   rate_limit_qps: number;
   mount_count: number;
 }
 
+export type DashboardDriveItem = DashboardDriveSummary;
+
 export type ScanStatus = 'pending' | 'running' | 'succeeded' | 'failed';
+export type ScanMode = 'incremental' | 'full';
+export type ScanTriggerSource = 'manual' | 'scheduled';
+export type ScanIntervalMinutes = 0 | 15 | 30 | 60 | 360 | 1440;
 
 export interface ScanTaskItem {
   id: string;
@@ -75,7 +82,10 @@ export interface ScanTaskItem {
   library_name: string | null;
   mount_path: string | null;
   status: ScanStatus;
+  scan_mode: ScanMode;
+  trigger_source: ScanTriggerSource;
   scanned_dirs: number;
+  skipped_dirs: number;
   added_files: number;
   updated_files: number;
   unavailable_files: number;
@@ -97,7 +107,15 @@ export interface DashboardResponse {
 
 // Drives
 export type DriveProviderType = 'mock' | 'openlist' | '115_open';
-export type DriveAuthMode = 'mock' | 'token' | 'password';
+export type DriveAuthMode = 'mock' | 'token' | 'password' | 'pkce_oauth';
+export type DriveAuthStatus = 'authorized' | 'expiring_soon' | 'reauth_required';
+export type Drive115AuthPollStatus =
+  | 'waiting'
+  | 'scanned'
+  | 'authorized'
+  | 'expired'
+  | 'canceled'
+  | 'failed';
 
 export interface DriveItem {
   id: string;
@@ -108,12 +126,38 @@ export interface DriveItem {
   auth_mode: DriveAuthMode;
   has_credentials: boolean;
   credential_mask: string;
+  app_id_mask: string | null;
+  auth_status: DriveAuthStatus | null;
+  token_expires_at: string | null;
   username_hint: string | null;
   rate_limit_qps: number;
   is_enabled: boolean;
   mount_count: number;
   created_at: string;
   updated_at: string;
+}
+
+export interface Drive115AuthStartRequest {
+  drive_id?: string | null;
+  name?: string | null;
+  app_id?: string | null;
+  rate_limit_qps?: number;
+}
+
+export interface Drive115AuthStartResponse {
+  session_id: string;
+  mode: 'create' | 'reauth';
+  qr_image_data_url: string;
+  expires_at: string;
+  poll_interval_ms: number;
+}
+
+export interface Drive115AuthStatusResponse {
+  session_id: string;
+  status: Drive115AuthPollStatus;
+  message: string;
+  expires_at: string;
+  drive: DriveItem | null;
 }
 
 export interface DriveListResponse {
@@ -151,7 +195,7 @@ export interface DriveTestRequest {
   provider_type: DriveProviderType;
   base_url: string;
   public_base_url?: string | null;
-  auth_mode: DriveAuthMode;
+  auth_mode: 'mock' | 'token' | 'password';
   token?: string | null;
   username?: string | null;
   password?: string | null;
@@ -175,8 +219,12 @@ export interface BrowseEntry {
 export interface DriveBrowseResponse {
   path: string;
   parent_path: string | null;
+  external_id: string;
+  parent_external_id: string | null;
   entries: BrowseEntry[];
 }
+
+export type BrowseResponse = DriveBrowseResponse;
 
 // Libraries & Mounts
 export type CollectionType = 'movies' | 'tvshows';
@@ -189,6 +237,9 @@ export interface MountItem {
   drive_type: DriveProviderType;
   root_external_id: string;
   root_path: string;
+  scan_mode: ScanMode;
+  scan_interval_minutes: ScanIntervalMinutes;
+  next_scheduled_scan_at: string | null;
   last_scanned_at: string | null;
   latest_scan: ScanTaskItem | null;
 }
@@ -224,6 +275,17 @@ export interface MountCreateRequest {
   drive_account_id: string;
   root_external_id: string;
   root_path: string;
+  scan_mode?: ScanMode;
+  scan_interval_minutes?: ScanIntervalMinutes;
+}
+
+export interface MountUpdateRequest {
+  scan_mode?: ScanMode;
+  scan_interval_minutes?: ScanIntervalMinutes;
+}
+
+export interface ScanTriggerRequest {
+  scan_mode?: ScanMode;
 }
 
 export interface LibraryScanResponse {

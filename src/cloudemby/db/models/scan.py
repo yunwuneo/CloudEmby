@@ -28,7 +28,25 @@ class ScanTask(Base, UUID32PrimaryKeyMixin):
         index=True,
     )
     status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
+    scan_mode: Mapped[str] = mapped_column(
+        String(16),
+        default="full",
+        server_default="full",
+        nullable=False,
+    )
+    trigger_source: Mapped[str] = mapped_column(
+        String(16),
+        default="manual",
+        server_default="manual",
+        nullable=False,
+    )
     scanned_dirs: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    skipped_dirs: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default="0",
+        nullable=False,
+    )
     added_files: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     updated_files: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     unavailable_files: Mapped[int] = mapped_column(Integer, default=0, nullable=False)

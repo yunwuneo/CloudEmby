@@ -1,11 +1,10 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Plus } from 'lucide-react';
-import { apiRequest, getErrorMessage } from '../../lib/api-client';
+import { Plus, QrCode } from 'lucide-react';
+import { api, getErrorMessage } from '../../lib/api-client';
 import type {
   DriveCreateRequest,
   DriveItem,
-  DriveListResponse,
   DriveTestResponse,
   DriveUpdateRequest,
 } from '../../types/admin';
@@ -16,7 +15,8 @@ import { QueryErrorState } from '../../components/ui/QueryErrorState';
 import { Skeleton } from '../../components/ui/Skeleton';
 import { useToast } from '../../components/ui/Toast';
 import { DriveCard } from './DriveCard';
-import { Drive115PlaceholderCard } from './Drive115PlaceholderCard';
+import { Drive115AddCard } from './Drive115AddCard';
+import { Drive115AuthModal } from './Drive115AuthModal';
 import { DriveFormDrawer } from './DriveFormDrawer';
 
 export function DrivesPage() {
@@ -26,13 +26,18 @@ export function DrivesPage() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [editingDrive, setEditingDrive] = useState<DriveItem | null>(null);
   const [deletingDrive, setDeletingDrive] = useState<DriveItem | null>(null);
+  const [auth115Modal, setAuth115Modal] = useState<{
+    open: boolean;
+    mode: 'create' | 'reauth';
+    drive: DriveItem | null;
+  }>({ open: false, mode: 'create', drive: null });
   const [testingId, setTestingId] = useState<string | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, DriveTestResponse>>({});
 
   const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['drives'],
-    queryFn: () => apiRequest<DriveListResponse>('/api/admin/drives'),
+    queryFn: () => api.drives.list(),
   });
 
   const invalidateRelated = () => {
@@ -50,15 +55,9 @@ export function DrivesPage() {
       driveId?: string;
     }) => {
       if (driveId) {
-        return apiRequest<DriveItem>(`/api/admin/drives/${driveId}`, {
-          method: 'PUT',
-          body: payload,
-        });
+        return api.drives.update(driveId, payload as DriveUpdateRequest);
       }
-      return apiRequest<DriveItem>('/api/admin/drives', {
-        method: 'POST',
-        body: payload,
-      });
+      return api.drives.create(payload as DriveCreateRequest);
     },
     onSuccess: (saved, vars) => {
       invalidateRelated();
@@ -74,10 +73,7 @@ export function DrivesPage() {
   const toggleMutation = useMutation({
     mutationFn: async ({ id, is_enabled }: { id: string; is_enabled: boolean }) => {
       setTogglingId(id);
-      return apiRequest<DriveItem>(`/api/admin/drives/${id}`, {
-        method: 'PUT',
-        body: { is_enabled },
-      });
+      return api.drives.update(id, { is_enabled });
     },
     onSuccess: (updated) => {
       invalidateRelated();
@@ -90,8 +86,7 @@ export function DrivesPage() {
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) =>
-      apiRequest(`/api/admin/drives/${id}`, { method: 'DELETE' }),
+    mutationFn: (id: string) => api.drives.delete(id),
     onSuccess: () => {
       const removed = deletingDrive?.name ?? '';
       setDeletingDrive(null);
@@ -106,9 +101,7 @@ export function DrivesPage() {
   const handleTestCard = async (drive: DriveItem) => {
     setTestingId(drive.id);
     try {
-      const result = await apiRequest<DriveTestResponse>(`/api/admin/drives/${drive.id}/test`, {
-        method: 'POST',
-      });
+      const result = await api.drives.testById(drive.id);
       setTestResults((prev) => ({ ...prev, [drive.id]: result }));
       if (result.ok) {
         toast.success(`「${drive.name}」连通正常`, `响应 ${result.latency_ms}ms`);
@@ -129,6 +122,7 @@ export function DrivesPage() {
   };
 
   const drives = data?.items ?? [];
+  const has115Drive = drives.some((d) => d.provider_type === '115_open');
 
   return (
     <div className="space-y-5">
@@ -136,16 +130,25 @@ export function DrivesPage() {
         title="网盘管理"
         description="配置只读扫描与 302 换链网盘实例，凭证保存后严格加密脱敏。"
         actions={
-          <Button
-            variant="primary"
-            icon={<Plus className="h-4 w-4" strokeWidth={2} />}
-            onClick={() => {
-              setEditingDrive(null);
-              setDrawerOpen(true);
-            }}
-          >
-            添加 OpenList 网盘
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              variant="secondary"
+              icon={<QrCode className="h-4 w-4" strokeWidth={1.75} />}
+              onClick={() => setAuth115Modal({ open: true, mode: 'create', drive: null })}
+            >
+              添加 115 开放平台
+            </Button>
+            <Button
+              variant="primary"
+              icon={<Plus className="h-4 w-4" strokeWidth={2} />}
+              onClick={() => {
+                setEditingDrive(null);
+                setDrawerOpen(true);
+              }}
+            >
+              添加 OpenList 网盘
+            </Button>
+          </div>
         }
       />
 
@@ -168,6 +171,7 @@ export function DrivesPage() {
               testResult={testResults[drive.id]}
               onTest={() => void handleTestCard(drive)}
               onToggle={(enabled) => toggleMutation.mutate({ id: drive.id, is_enabled: enabled })}
+              onReauth={() => setAuth115Modal({ open: true, mode: 'reauth', drive })}
               onEdit={() => {
                 setEditingDrive(drive);
                 setDrawerOpen(true);
@@ -175,7 +179,11 @@ export function DrivesPage() {
               onDelete={() => setDeletingDrive(drive)}
             />
           ))}
-          <Drive115PlaceholderCard />
+          {!has115Drive && (
+            <Drive115AddCard
+              onAdd={() => setAuth115Modal({ open: true, mode: 'create', drive: null })}
+            />
+          )}
         </div>
       )}
 
@@ -187,8 +195,28 @@ export function DrivesPage() {
           setDrawerOpen(false);
           setEditingDrive(null);
         }}
+        onReauth={(drive) => {
+          setDrawerOpen(false);
+          setEditingDrive(null);
+          setAuth115Modal({ open: true, mode: 'reauth', drive });
+        }}
         onSubmit={async (payload, driveId) => {
           await saveMutation.mutateAsync({ payload, driveId });
+        }}
+      />
+
+      <Drive115AuthModal
+        open={auth115Modal.open}
+        mode={auth115Modal.mode}
+        drive={auth115Modal.drive}
+        onClose={() => setAuth115Modal((prev) => ({ ...prev, open: false }))}
+        onAuthorized={(savedDrive) => {
+          setTestResults((prev) => {
+            if (!(savedDrive.id in prev)) return prev;
+            const next = { ...prev };
+            delete next[savedDrive.id];
+            return next;
+          });
         }}
       />
 

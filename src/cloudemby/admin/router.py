@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections import defaultdict
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
@@ -34,6 +35,9 @@ from cloudemby.admin.schemas import (
     DashboardCounts,
     DashboardDriveItem,
     DashboardResponse,
+    Drive115AuthStartRequest,
+    Drive115AuthStartResponse,
+    Drive115AuthStatusResponse,
     DriveBrowseResponse,
     DriveCreateRequest,
     DriveItem,
@@ -54,11 +58,13 @@ from cloudemby.admin.schemas import (
     MediaSubtitleItem,
     MountCreateRequest,
     MountItem,
+    MountUpdateRequest,
     OkResponse,
     PlayStateDetail,
     ResetPasswordRequest,
     ScanTaskItem,
     ScanTaskListResponse,
+    ScanTriggerRequest,
     SeasonDetail,
     SessionItem,
     SessionListResponse,
@@ -90,14 +96,20 @@ from cloudemby.db.models.scan import ScanTask
 from cloudemby.db.models.system import SystemSetting
 from cloudemby.db.models.user import User, UserToken
 from cloudemby.providers.base import CloudDriveProvider, DriveDirRef, DriveError
+from cloudemby.providers.drive115 import (
+    Drive115OAuthError,
+    Drive115OAuthManager,
+    build_115_drive_summary,
+)
 from cloudemby.providers.factory import (
     DriveAccountSnapshot,
-    create_provider,
+    create_managed_provider,
     refresh_drive_runtime_state,
     remove_drive_runtime_state,
 )
 from cloudemby.providers.mock import MockDriveProvider
 from cloudemby.providers.openlist import OpenListDriveProvider
+from cloudemby.scanner.scheduler import compute_next_scheduled_scan_at
 from cloudemby.scanner.service import ScannerService
 from cloudemby.services.assets import AssetProxyService
 from cloudemby.services.auth import AuthError, AuthService
@@ -105,6 +117,9 @@ from cloudemby.services.playback import PlaybackService
 
 logger = logging.getLogger(__name__)
 admin_router = APIRouter(prefix="/api/admin", tags=["admin"])
+
+_115_APP_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_VALID_SCAN_INTERVALS = frozenset({0, 15, 30, 60, 360, 1440})
 
 _RESOLUTION_RANK = {
     "2160p": 400,
@@ -156,6 +171,23 @@ def _paths_overlap(a: str, b: str) -> bool:
     return norm_a.startswith(norm_b + "/") or norm_b.startswith(norm_a + "/")
 
 
+def _normalize_115_external_id(
+    norm_path: str,
+    raw_external_id: str | None,
+    *,
+    missing_detail: str,
+) -> str:
+    cleaned_ext = (raw_external_id or "").strip()
+    if norm_path == "/":
+        return "0" if cleaned_ext in {"", "/"} else cleaned_ext
+    if cleaned_ext in {"", "/"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=missing_detail,
+        )
+    return cleaned_ext
+
+
 async def _load_settings_map(session: AsyncSession) -> dict[str, str]:
     rows = (await session.scalars(select(SystemSetting))).all()
     return {row.key: row.value for row in rows}
@@ -187,8 +219,12 @@ def _serialize_drive(
     *,
     mount_count: int,
 ) -> DriveItem:
-    creds = _decrypt_creds_safe(cipher, account.encrypted_credentials)
     ptype = account.provider_type.lower()
+    if ptype == "115_open":
+        summary = build_115_drive_summary(account, cipher, mount_count=mount_count)
+        return DriveItem(**summary)
+
+    creds = _decrypt_creds_safe(cipher, account.encrypted_credentials)
     if ptype == "mock":
         auth_mode = "mock"
         has_creds = True
@@ -217,6 +253,9 @@ def _serialize_drive(
         auth_mode=auth_mode,
         has_credentials=has_creds,
         credential_mask=mask,
+        app_id_mask=None,
+        auth_status=None,
+        token_expires_at=None,
         username_hint=username_hint,
         rate_limit_qps=account.rate_limit_qps,
         is_enabled=account.is_enabled,
@@ -241,7 +280,10 @@ def _serialize_scan_task(
         library_name=lib_name,
         mount_path=mount_path,
         status=task.status,
+        scan_mode=task.scan_mode,
+        trigger_source=task.trigger_source,
         scanned_dirs=task.scanned_dirs,
+        skipped_dirs=task.skipped_dirs,
         added_files=task.added_files,
         updated_files=task.updated_files,
         unavailable_files=task.unavailable_files,
@@ -454,18 +496,28 @@ async def get_dashboard(
     ).all()
     mount_counts = {d_id: int(cnt or 0) for d_id, cnt in mount_counts_rows}
 
-    drive_items = [
-        DashboardDriveItem(
-            id=d.id,
-            name=d.name,
-            provider_type=d.provider_type,
-            base_url=d.base_url,
-            is_enabled=d.is_enabled,
-            rate_limit_qps=d.rate_limit_qps,
-            mount_count=mount_counts.get(d.id, 0),
+    cipher: CredentialCipher = request.app.state.cipher
+    drive_items: list[DashboardDriveItem] = []
+    for d in drives:
+        app_id_mask: str | None = None
+        auth_status: Any = None
+        if d.provider_type.lower() == "115_open":
+            summary = build_115_drive_summary(d, cipher, mount_count=mount_counts.get(d.id, 0))
+            app_id_mask = summary["app_id_mask"]
+            auth_status = summary["auth_status"]
+        drive_items.append(
+            DashboardDriveItem(
+                id=d.id,
+                name=d.name,
+                provider_type=d.provider_type,
+                base_url=d.base_url,
+                app_id_mask=app_id_mask,
+                auth_status=auth_status,
+                is_enabled=d.is_enabled,
+                rate_limit_qps=d.rate_limit_qps,
+                mount_count=mount_counts.get(d.id, 0),
+            )
         )
-        for d in drives
-    ]
 
     raw_cache = playback_service.cache_stats()
     hits = int(raw_cache.get("hits", 0))
@@ -586,7 +638,7 @@ async def create_drive(
     else:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="115 开放平台适配器将在 Phase 2 支持",
+            detail="115 开放平台请通过扫码授权接口（/api/admin/drives/115/auth/start）创建",
         )
 
     account = DriveAccount(
@@ -619,17 +671,48 @@ async def update_drive(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="网盘不存在")
 
     existing_creds = _decrypt_creds_safe(cipher, account.encrypted_credentials)
-    target_ptype = (payload.provider_type or account.provider_type).lower()
-    if target_ptype == "115_open":
+    current_ptype = account.provider_type.lower()
+    if payload.provider_type is not None and payload.provider_type.lower() != current_ptype:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="115 开放平台适配器将在 Phase 2 支持",
+            detail="禁止修改已有网盘的 provider_type",
         )
+    target_ptype = current_ptype
+
+    if target_ptype == "115_open":
+        if payload.name is not None:
+            cleaned_name = payload.name.strip()
+            if not cleaned_name:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="网盘名称不能为空",
+                )
+            account.name = cleaned_name
+        if payload.rate_limit_qps is not None:
+            if not (0.5 <= payload.rate_limit_qps <= 3.0):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="115 开放平台限流阈值必须在 0.5–3.0 QPS 之间",
+                )
+            account.rate_limit_qps = payload.rate_limit_qps
+        if payload.is_enabled is not None:
+            account.is_enabled = payload.is_enabled
+        await session.commit()
+        await session.refresh(account)
+        refresh_drive_runtime_state(drive_id, rate_limit_qps=account.rate_limit_qps)
+        playback_service.invalidate_drive_account(drive_id)
+        mount_count = int(
+            await session.scalar(
+                select(func.count(LibraryMount.id)).where(
+                    LibraryMount.drive_account_id == drive_id
+                )
+            )
+            or 0
+        )
+        return _serialize_drive(account, cipher, mount_count=mount_count)
 
     if payload.name is not None:
         account.name = payload.name.strip()
-    if payload.provider_type is not None:
-        account.provider_type = target_ptype
     if payload.base_url is not None:
         cleaned = payload.base_url.strip()
         if target_ptype == "openlist":
@@ -718,9 +801,16 @@ async def delete_drive(
 ) -> OkResponse:
     """Delete a drive account while preserving logical MediaItems & UserPlayState."""
     playback_service: PlaybackService = request.app.state.playback_service
+    scanner: ScannerService = request.app.state.scanner_service
     account = await session.get(DriveAccount, drive_id)
     if account is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="网盘不存在")
+
+    mount_ids = (
+        await session.scalars(
+            select(LibraryMount.id).where(LibraryMount.drive_account_id == drive_id)
+        )
+    ).all()
 
     # Identify affected logical MediaItems before removing physical files
     affected_item_ids = set(
@@ -748,6 +838,8 @@ async def delete_drive(
 
     await session.delete(account)
     await session.commit()
+    for mid in mount_ids:
+        scanner.forget_mount(mid)
     remove_drive_runtime_state(drive_id)
     playback_service.invalidate_drive_account(drive_id)
     return OkResponse(ok=True)
@@ -766,6 +858,135 @@ async def _run_provider_test(provider: CloudDriveProvider) -> DriveTestResponse:
         await provider.aclose()
 
 
+@admin_router.post("/drives/115/auth/start", response_model=Drive115AuthStartResponse)
+async def start_115_oauth(
+    payload: Drive115AuthStartRequest,
+    request: Request,
+    admin_ctx: AdminAuthContext = Depends(require_admin),
+) -> Drive115AuthStartResponse:
+    cipher: CredentialCipher = request.app.state.cipher
+    oauth_mgr: Drive115OAuthManager = request.app.state.oauth_115_manager
+    drive_id = payload.drive_id.strip() if payload.drive_id else None
+
+    if drive_id:
+        async with request.app.state.session_factory() as session:
+            account = await session.get(DriveAccount, drive_id)
+            if account is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="目标 115 网盘不存在",
+                )
+            if account.provider_type.lower() != "115_open":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="仅支持对 115_open 网盘执行扫码续期",
+                )
+            existing_creds = _decrypt_creds_safe(cipher, account.encrypted_credentials)
+            client_id = (
+                (payload.app_id or "").strip()
+                or str(existing_creds.get("client_id") or "").strip()
+            )
+            effective_name = (payload.name or "").strip() or account.name
+            effective_qps = (
+                payload.rate_limit_qps
+                if payload.rate_limit_qps is not None
+                else min(3.0, max(0.5, float(account.rate_limit_qps)))
+            )
+        if not client_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="缺少 115 开放平台 AppID (client_id)",
+            )
+    else:
+        effective_name = (payload.name or "").strip()
+        if not effective_name:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="新建 115 网盘时必须提供账号名称",
+            )
+        client_id = (payload.app_id or "").strip()
+        if not client_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="新建 115 网盘时必须提供 AppID (client_id)",
+            )
+        effective_qps = payload.rate_limit_qps if payload.rate_limit_qps is not None else 1.0
+
+    if not _115_APP_ID_RE.fullmatch(client_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="115 AppID 仅允许字母、数字、下划线与短横线",
+        )
+
+    try:
+        started = await oauth_mgr.start_auth(
+            admin_user_id=admin_ctx.user.id,
+            client_id=client_id,
+            drive_id=drive_id,
+            name=effective_name,
+            rate_limit_qps=effective_qps,
+        )
+    except Drive115OAuthError as exc:
+        raise HTTPException(
+            status_code=exc.status_code or status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
+
+    return Drive115AuthStartResponse(
+        session_id=started.session_id,
+        mode=started.mode,
+        qr_image_data_url=started.qr_image_data_url,
+        expires_at=_fmt_dt_req(started.expires_at),
+        poll_interval_ms=started.poll_interval_ms,
+    )
+
+
+@admin_router.get(
+    "/drives/115/auth/sessions/{session_id}/status",
+    response_model=Drive115AuthStatusResponse,
+)
+async def poll_115_oauth_status(
+    session_id: str,
+    request: Request,
+    admin_ctx: AdminAuthContext = Depends(require_admin),
+) -> Drive115AuthStatusResponse:
+    oauth_mgr: Drive115OAuthManager = request.app.state.oauth_115_manager
+    cipher: CredentialCipher = request.app.state.cipher
+    playback_service: PlaybackService = request.app.state.playback_service
+    try:
+        result = await oauth_mgr.poll_status(
+            session_id=session_id,
+            admin_user_id=admin_ctx.user.id,
+            session_factory=request.app.state.session_factory,
+            cipher=cipher,
+            playback_service=playback_service,
+        )
+    except Drive115OAuthError as exc:
+        raise HTTPException(
+            status_code=exc.status_code or status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+    return Drive115AuthStatusResponse(
+        session_id=result.session_id,
+        status=cast(Any, result.status),
+        message=result.message,
+        expires_at=_fmt_dt_req(result.expires_at),
+        drive=DriveItem(**result.drive_dict) if result.drive_dict is not None else None,
+    )
+
+
+@admin_router.delete("/drives/115/auth/sessions/{session_id}", response_model=OkResponse)
+async def cancel_115_oauth_session(
+    session_id: str,
+    request: Request,
+    admin_ctx: AdminAuthContext = Depends(require_admin),
+) -> OkResponse:
+    oauth_mgr: Drive115OAuthManager = request.app.state.oauth_115_manager
+    oauth_mgr.cancel_session(session_id=session_id, admin_user_id=admin_ctx.user.id)
+    return OkResponse(ok=True)
+
+
 @admin_router.post("/drives/test", response_model=DriveTestResponse)
 async def test_drive_connection_unsaved(
     payload: DriveTestRequest,
@@ -781,6 +1002,7 @@ async def test_drive_connection_unsaved(
     existing_pub_url: str | None = None
     existing_qps = 5.0
     existing_creds: dict[str, Any] = {}
+    existing_snapshot: DriveAccountSnapshot | None = None
     async with request.app.state.session_factory() as session:
         cfg = await _load_settings_map(session)
         mock_url = cfg.get("mock_stream_url", settings.mock_stream_url)
@@ -796,10 +1018,25 @@ async def test_drive_connection_unsaved(
             existing_pub_url = existing_account.public_base_url
             existing_qps = existing_account.rate_limit_qps
             existing_creds = _decrypt_creds_safe(cipher, existing_account.encrypted_credentials)
+            existing_snapshot = DriveAccountSnapshot.from_account(existing_account)
 
     ptype = (payload.provider_type or existing_ptype).lower()
     if ptype == "mock":
         return await _run_provider_test(MockDriveProvider(mock_stream_url=mock_url))
+    if ptype == "115_open":
+        if existing_snapshot is None:
+            return DriveTestResponse(
+                ok=False,
+                latency_ms=0,
+                message="请先通过扫码授权绑定 115 开放平台",
+            )
+        provider = await create_managed_provider(
+            request.app.state.session_factory,
+            cipher,
+            existing_snapshot,
+            mock_stream_url=mock_url,
+        )
+        return await _run_provider_test(provider)
     if ptype != "openlist":
         return DriveTestResponse(
             ok=False,
@@ -883,7 +1120,12 @@ async def test_drive_connection(
         mock_url = cfg.get("mock_stream_url", settings.mock_stream_url)
         snapshot = DriveAccountSnapshot.from_account(account)
     try:
-        provider = create_provider(snapshot, cipher, mock_stream_url=mock_url)
+        provider = await create_managed_provider(
+            request.app.state.session_factory,
+            cipher,
+            snapshot,
+            mock_stream_url=mock_url,
+        )
     except (ValueError, NotImplementedError) as exc:
         return DriveTestResponse(ok=False, latency_ms=0, message=str(exc))
     return await _run_provider_test(provider)
@@ -894,6 +1136,7 @@ async def browse_drive(
     drive_id: str,
     request: Request,
     path: str = Query(default="/"),
+    external_id: str | None = Query(default=None),
     _admin: AdminAuthContext = Depends(require_admin),
 ) -> DriveBrowseResponse:
     cipher: CredentialCipher = request.app.state.cipher
@@ -906,16 +1149,44 @@ async def browse_drive(
         cfg = await _load_settings_map(session)
         mock_url = cfg.get("mock_stream_url", settings.mock_stream_url)
         snapshot = DriveAccountSnapshot.from_account(account)
+
     norm_path = normalize_drive_path(path)
+    parent = None if norm_path == "/" else parent_drive_path(norm_path)
+    ptype = snapshot.provider_type.lower()
+
+    if ptype == "115_open":
+        effective_ext_id = _normalize_115_external_id(
+            norm_path,
+            external_id,
+            missing_detail="浏览 115 非根目录时必须提供 external_id (cid)",
+        )
+        parent_ext_id: str | None = (
+            None if norm_path == "/" else ("0" if parent == "/" else None)
+        )
+    else:
+        effective_ext_id = (external_id or "").strip() or norm_path
+        parent_ext_id = parent
 
     try:
-        provider = create_provider(snapshot, cipher, mock_stream_url=mock_url)
+        provider = await create_managed_provider(
+            request.app.state.session_factory,
+            cipher,
+            snapshot,
+            mock_stream_url=mock_url,
+        )
     except (ValueError, NotImplementedError) as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     try:
-        entries = await provider.list_directory(DriveDirRef(external_id=norm_path, path=norm_path))
+        entries = await provider.list_directory(
+            DriveDirRef(external_id=effective_ext_id, path=norm_path)
+        )
     except DriveError as exc:
+        if exc.status_code == 401:
+            raise HTTPException(
+                status_code=status.HTTP_424_FAILED_DEPENDENCY,
+                detail=f"网盘授权已失效：{exc}",
+            ) from exc
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"浏览网盘目录失败：{exc}",
@@ -924,10 +1195,11 @@ async def browse_drive(
         await provider.aclose()
 
     entries.sort(key=lambda e: (not e.is_dir, e.name.lower()))
-    parent = None if norm_path == "/" else parent_drive_path(norm_path)
     return DriveBrowseResponse(
         path=norm_path,
         parent_path=parent,
+        external_id=effective_ext_id,
+        parent_external_id=parent_ext_id,
         entries=[
             BrowseEntry(
                 name=e.name,
@@ -943,6 +1215,38 @@ async def browse_drive(
 
 
 # ── 4. Libraries, Mounts & Scans ──────────────────────────────────────────────
+
+
+def _serialize_mount_item(
+    mount: LibraryMount,
+    *,
+    drive: DriveAccount | None,
+    library_name: str,
+    latest_scan: ScanTask | None,
+) -> MountItem:
+    scan_mode = mount.scan_mode if mount.scan_mode in {"full", "incremental"} else "full"
+    next_scan = compute_next_scheduled_scan_at(mount, latest_scan)
+    return MountItem(
+        id=mount.id,
+        library_id=mount.library_id,
+        drive_account_id=mount.drive_account_id,
+        drive_name=drive.name if drive else "已删除网盘",
+        drive_type=drive.provider_type if drive else "unknown",
+        root_external_id=mount.root_external_id,
+        root_path=mount.root_path,
+        scan_mode=cast(Any, scan_mode),
+        scan_interval_minutes=int(mount.scan_interval_minutes or 0),
+        next_scheduled_scan_at=_fmt_dt(next_scan),
+        last_scanned_at=_fmt_dt(mount.last_scanned_at),
+        latest_scan=(
+            _serialize_scan_task(
+                latest_scan,
+                mount_meta={mount.id: (library_name, mount.root_path)},
+            )
+            if latest_scan is not None
+            else None
+        ),
+    )
 
 
 async def _build_library_item(session: AsyncSession, library: Library) -> LibraryItem:
@@ -971,23 +1275,11 @@ async def _build_library_item(session: AsyncSession, library: Library) -> Librar
             .limit(1)
         )
         mount_items.append(
-            MountItem(
-                id=m.id,
-                library_id=m.library_id,
-                drive_account_id=m.drive_account_id,
-                drive_name=drive.name if drive else "已删除网盘",
-                drive_type=drive.provider_type if drive else "unknown",
-                root_external_id=m.root_external_id,
-                root_path=m.root_path,
-                last_scanned_at=_fmt_dt(m.last_scanned_at),
-                latest_scan=(
-                    _serialize_scan_task(
-                        latest,
-                        mount_meta={m.id: (library.name, m.root_path)},
-                    )
-                    if latest is not None
-                    else None
-                ),
+            _serialize_mount_item(
+                m,
+                drive=drive,
+                library_name=library.name,
+                latest_scan=latest,
             )
         )
 
@@ -1079,12 +1371,17 @@ async def update_library(
 @admin_router.delete("/libraries/{library_id}", response_model=OkResponse)
 async def delete_library(
     library_id: str,
+    request: Request,
     _admin: AdminAuthContext = Depends(require_admin),
     session: AsyncSession = Depends(get_admin_db),
 ) -> OkResponse:
+    scanner: ScannerService = request.app.state.scanner_service
     lib = await session.get(Library, library_id)
     if lib is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="媒体库不存在")
+    mount_ids = (
+        await session.scalars(select(LibraryMount.id).where(LibraryMount.library_id == library_id))
+    ).all()
     try:
         # Mark associated MediaFiles unavailable before deleting the library so Dashboard
         # counts never stay inflated by orphan available files.
@@ -1102,6 +1399,8 @@ async def delete_library(
             status_code=status.HTTP_409_CONFLICT,
             detail="该媒体库下存在用户播放记录，无法直接删除（请先移除挂载以保留历史进度）",
         ) from exc
+    for mid in mount_ids:
+        scanner.forget_mount(mid)
     return OkResponse(ok=True)
 
 
@@ -1124,13 +1423,28 @@ async def create_mount(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="网盘不存在")
 
     norm_path = normalize_drive_path(payload.root_path)
+    raw_ext = (payload.root_external_id or "").strip()
+    if drive.provider_type.lower() == "115_open":
+        root_ext_id = _normalize_115_external_id(
+            norm_path,
+            raw_ext,
+            missing_detail=(
+                "115 开放平台挂载非根目录时必须提供有效的目录 cid (root_external_id)"
+            ),
+        )
+    else:
+        root_ext_id = raw_ext or norm_path
+
     existing_mounts = (
         await session.scalars(
             select(LibraryMount).where(LibraryMount.drive_account_id == payload.drive_account_id)
         )
     ).all()
     for existing in existing_mounts:
-        if _paths_overlap(existing.root_path, norm_path):
+        if _paths_overlap(existing.root_path, norm_path) or (
+            drive.provider_type.lower() == "115_open"
+            and existing.root_external_id == root_ext_id
+        ):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=(
@@ -1139,35 +1453,73 @@ async def create_mount(
                 ),
             )
 
-    root_ext_id = (payload.root_external_id or norm_path).strip() or norm_path
     mount = LibraryMount(
         library_id=library_id,
         drive_account_id=drive.id,
         root_external_id=root_ext_id,
         root_path=norm_path,
+        scan_mode=payload.scan_mode,
+        scan_interval_minutes=payload.scan_interval_minutes,
     )
     session.add(mount)
     await session.commit()
     await session.refresh(mount)
-    return MountItem(
-        id=mount.id,
-        library_id=mount.library_id,
-        drive_account_id=drive.id,
-        drive_name=drive.name,
-        drive_type=drive.provider_type,
-        root_external_id=mount.root_external_id,
-        root_path=mount.root_path,
-        last_scanned_at=None,
+    return _serialize_mount_item(
+        mount,
+        drive=drive,
+        library_name=lib.name,
         latest_scan=None,
+    )
+
+
+@admin_router.patch("/mounts/{mount_id}", response_model=MountItem)
+async def update_mount_policy(
+    mount_id: str,
+    payload: MountUpdateRequest,
+    _admin: AdminAuthContext = Depends(require_admin),
+    session: AsyncSession = Depends(get_admin_db),
+) -> MountItem:
+    mount = await session.get(LibraryMount, mount_id)
+    if mount is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="挂载目录不存在")
+
+    if payload.scan_mode is not None:
+        mount.scan_mode = payload.scan_mode
+    if payload.scan_interval_minutes is not None:
+        if payload.scan_interval_minutes not in _VALID_SCAN_INTERVALS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="不支持的定时扫描周期",
+            )
+        mount.scan_interval_minutes = payload.scan_interval_minutes
+
+    await session.commit()
+    await session.refresh(mount)
+
+    lib = await session.get(Library, mount.library_id)
+    drive = await session.get(DriveAccount, mount.drive_account_id)
+    latest = await session.scalar(
+        select(ScanTask)
+        .where(ScanTask.library_mount_id == mount.id)
+        .order_by(ScanTask.started_at.desc().nulls_last(), ScanTask.id.desc())
+        .limit(1)
+    )
+    return _serialize_mount_item(
+        mount,
+        drive=drive,
+        library_name=lib.name if lib else "",
+        latest_scan=latest,
     )
 
 
 @admin_router.delete("/mounts/{mount_id}", response_model=OkResponse)
 async def delete_mount(
     mount_id: str,
+    request: Request,
     _admin: AdminAuthContext = Depends(require_admin),
     session: AsyncSession = Depends(get_admin_db),
 ) -> OkResponse:
+    scanner: ScannerService = request.app.state.scanner_service
     mount = await session.get(LibraryMount, mount_id)
     if mount is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="挂载目录不存在")
@@ -1186,6 +1538,7 @@ async def delete_mount(
     await session.flush()
     await _recompute_media_availability(session, affected_item_ids=affected_item_ids)
     await session.commit()
+    scanner.forget_mount(mount_id)
     return OkResponse(ok=True)
 
 
@@ -1194,6 +1547,8 @@ async def _spawn_mount_scan(
     session: AsyncSession,
     mount: LibraryMount,
     library_name: str,
+    *,
+    scan_mode_override: str | None = None,
 ) -> ScanTaskItem:
     scanner: ScannerService = request.app.state.scanner_service
     bg_tasks: set[asyncio.Task[Any]] = request.app.state.background_tasks
@@ -1203,6 +1558,10 @@ async def _spawn_mount_scan(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"挂载目录 {mount.root_path!r} 正在扫描中，请勿重复触发",
         )
+
+    effective_mode = scan_mode_override or (
+        mount.scan_mode if mount.scan_mode in {"full", "incremental"} else "full"
+    )
 
     try:
         drive = await session.get(DriveAccount, mount.drive_account_id)
@@ -1215,6 +1574,9 @@ async def _spawn_mount_scan(
         task_row = ScanTask(
             library_mount_id=mount.id,
             status="pending",
+            scan_mode=effective_mode,
+            trigger_source="manual",
+            skipped_dirs=0,
             started_at=utcnow(),
         )
         session.add(task_row)
@@ -1229,7 +1591,13 @@ async def _spawn_mount_scan(
 
     async def _run() -> None:
         try:
-            await scanner.scan_mount(mount_id, existing_task_id=task_id, _reserved=True)
+            await scanner.scan_mount(
+                mount_id,
+                existing_task_id=task_id,
+                scan_mode=effective_mode,
+                trigger_source="manual",
+                _reserved=True,
+            )
         except asyncio.CancelledError:
             try:
                 await asyncio.shield(scanner.mark_task_failed(task_id, "Scan cancelled"))
@@ -1269,6 +1637,7 @@ async def _spawn_mount_scan(
 async def scan_mount_endpoint(
     mount_id: str,
     request: Request,
+    payload: ScanTriggerRequest | None = Body(default=None),
     _admin: AdminAuthContext = Depends(require_admin),
     session: AsyncSession = Depends(get_admin_db),
 ) -> ScanTaskItem:
@@ -1276,13 +1645,20 @@ async def scan_mount_endpoint(
     if mount is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="挂载目录不存在")
     lib = await session.get(Library, mount.library_id)
-    return await _spawn_mount_scan(request, session, mount, lib.name if lib else "")
+    return await _spawn_mount_scan(
+        request,
+        session,
+        mount,
+        lib.name if lib else "",
+        scan_mode_override=payload.scan_mode if payload is not None else None,
+    )
 
 
 @admin_router.post("/libraries/{library_id}/scan", response_model=LibraryScanResponse)
 async def scan_library_endpoint(
     library_id: str,
     request: Request,
+    payload: ScanTriggerRequest | None = Body(default=None),
     _admin: AdminAuthContext = Depends(require_admin),
     session: AsyncSession = Depends(get_admin_db),
 ) -> LibraryScanResponse:
@@ -1293,6 +1669,7 @@ async def scan_library_endpoint(
         await session.scalars(select(LibraryMount).where(LibraryMount.library_id == library_id))
     ).all()
     tasks: list[ScanTaskItem] = []
+    mode_override = payload.scan_mode if payload is not None else None
     for mount in mounts:
         scanner: ScannerService = request.app.state.scanner_service
         if scanner.is_mount_scanning(mount.id):
@@ -1301,7 +1678,15 @@ async def scan_library_endpoint(
         if drive is None or not drive.is_enabled:
             continue
         try:
-            tasks.append(await _spawn_mount_scan(request, session, mount, lib.name))
+            tasks.append(
+                await _spawn_mount_scan(
+                    request,
+                    session,
+                    mount,
+                    lib.name,
+                    scan_mode_override=mode_override,
+                )
+            )
         except HTTPException as exc:
             if exc.status_code == status.HTTP_409_CONFLICT:
                 continue

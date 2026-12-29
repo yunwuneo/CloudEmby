@@ -1,17 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { FolderTree, Plus } from 'lucide-react';
-import { apiRequest, getErrorMessage } from '../../lib/api-client';
+import { api, getErrorMessage } from '../../lib/api-client';
 import type {
-  DriveListResponse,
   LibraryCreateRequest,
   LibraryItem,
-  LibraryListResponse,
-  LibraryScanResponse,
   LibraryUpdateRequest,
+  MountCreateRequest,
   MountItem,
+  MountUpdateRequest,
   ScanTaskItem,
-  ScanTaskListResponse,
 } from '../../types/admin';
 import { PageHeader } from '../../components/layout/PageHeader';
 import { Button } from '../../components/ui/Button';
@@ -22,6 +20,7 @@ import { Skeleton } from '../../components/ui/Skeleton';
 import { useToast } from '../../components/ui/Toast';
 import { LibraryCard } from './LibraryCard';
 import { LibraryFormModal } from './LibraryFormModal';
+import { MountSettingsModal } from './MountSettingsModal';
 import { RemoteDirectoryPickerModal } from './RemoteDirectoryPickerModal';
 
 export function LibrariesPage() {
@@ -33,6 +32,7 @@ export function LibrariesPage() {
   const [deletingLibrary, setDeletingLibrary] = useState<LibraryItem | null>(null);
 
   const [pickerLibrary, setPickerLibrary] = useState<LibraryItem | null>(null);
+  const [editingMountSettings, setEditingMountSettings] = useState<MountItem | null>(null);
   const [unbindingMount, setUnbindingMount] = useState<MountItem | null>(null);
 
   const [triggeringMountId, setTriggeringMountId] = useState<string | null>(null);
@@ -48,17 +48,17 @@ export function LibrariesPage() {
     refetch,
   } = useQuery({
     queryKey: ['libraries'],
-    queryFn: () => apiRequest<LibraryListResponse>('/api/admin/libraries'),
+    queryFn: () => api.libraries.list(),
   });
 
   const { data: drivesData } = useQuery({
     queryKey: ['drives'],
-    queryFn: () => apiRequest<DriveListResponse>('/api/admin/drives'),
+    queryFn: () => api.drives.list(),
   });
 
   const { data: scanTasksData } = useQuery({
     queryKey: ['scan-tasks'],
-    queryFn: () => apiRequest<ScanTaskListResponse>('/api/admin/scan-tasks?limit=30'),
+    queryFn: () => api.libraries.listScanTasks(30),
     refetchInterval: (query) => {
       const items = query.state.data?.items ?? [];
       const hasActive = items.some((t) => t.status === 'pending' || t.status === 'running');
@@ -97,9 +97,11 @@ export function LibrariesPage() {
         if (finished) {
           anyFinished = true;
           if (finished.status === 'succeeded') {
+            const skipPart =
+              finished.skipped_dirs > 0 ? ` · 跳过 ${finished.skipped_dirs} 目录` : '';
             toast.success(
               `「${finished.library_name ?? '已移除媒体库'} ${finished.mount_path ?? ''}」扫描完成`,
-              `新增 ${finished.added_files} 个文件 · 更新 ${finished.updated_files} 个`,
+              `新增 ${finished.added_files} 个文件 · 更新 ${finished.updated_files} 个${skipPart}`,
             );
           } else if (finished.status === 'failed') {
             toast.error(
@@ -135,15 +137,9 @@ export function LibrariesPage() {
       libraryId?: string;
     }) => {
       if (libraryId) {
-        return apiRequest<LibraryItem>(`/api/admin/libraries/${libraryId}`, {
-          method: 'PUT',
-          body: payload,
-        });
+        return api.libraries.update(libraryId, payload as LibraryUpdateRequest);
       }
-      return apiRequest<LibraryItem>('/api/admin/libraries', {
-        method: 'POST',
-        body: payload,
-      });
+      return api.libraries.create(payload as LibraryCreateRequest);
     },
     onSuccess: (saved, vars) => {
       setLibModalOpen(false);
@@ -157,8 +153,7 @@ export function LibrariesPage() {
   });
 
   const deleteLibraryMutation = useMutation({
-    mutationFn: (id: string) =>
-      apiRequest(`/api/admin/libraries/${id}`, { method: 'DELETE' }),
+    mutationFn: (id: string) => api.libraries.delete(id),
     onSuccess: () => {
       const name = deletingLibrary?.name ?? '';
       setDeletingLibrary(null);
@@ -176,12 +171,8 @@ export function LibrariesPage() {
       payload,
     }: {
       libraryId: string;
-      payload: { drive_account_id: string; root_external_id: string; root_path: string };
-    }) =>
-      apiRequest<MountItem>(`/api/admin/libraries/${libraryId}/mounts`, {
-        method: 'POST',
-        body: payload,
-      }),
+      payload: MountCreateRequest;
+    }) => api.libraries.createMount(libraryId, payload),
     onSuccess: (mount) => {
       setPickerLibrary(null);
       invalidateAll();
@@ -193,9 +184,26 @@ export function LibrariesPage() {
     },
   });
 
+  const updateMountMutation = useMutation({
+    mutationFn: ({
+      mountId,
+      payload,
+    }: {
+      mountId: string;
+      payload: MountUpdateRequest;
+    }) => api.libraries.updateMount(mountId, payload),
+    onSuccess: (mount) => {
+      setEditingMountSettings(null);
+      invalidateAll();
+      toast.success('挂载策略已更新', `${mount.drive_name}: ${mount.root_path}`);
+    },
+    onError: (err) => {
+      toast.error('更新挂载策略失败', getErrorMessage(err));
+    },
+  });
+
   const unbindMountMutation = useMutation({
-    mutationFn: (mountId: string) =>
-      apiRequest(`/api/admin/mounts/${mountId}`, { method: 'DELETE' }),
+    mutationFn: (mountId: string) => api.libraries.deleteMount(mountId),
     onSuccess: () => {
       const path = unbindingMount?.root_path ?? '';
       setUnbindingMount(null);
@@ -211,9 +219,7 @@ export function LibrariesPage() {
   const handleScanMount = async (mount: MountItem) => {
     setTriggeringMountId(mount.id);
     try {
-      const task = await apiRequest<ScanTaskItem>(`/api/admin/mounts/${mount.id}/scan`, {
-        method: 'POST',
-      });
+      const task = await api.libraries.triggerMountScan(mount.id);
       prevActiveIdsRef.current.add(task.id);
       toast.info('已启动扫描任务', `${mount.drive_name}: ${mount.root_path}`);
       await queryClient.invalidateQueries({ queryKey: ['scan-tasks'] });
@@ -228,9 +234,7 @@ export function LibrariesPage() {
   const handleScanLibrary = async (library: LibraryItem) => {
     setScanningLibraryId(library.id);
     try {
-      const res = await apiRequest<LibraryScanResponse>(`/api/admin/libraries/${library.id}/scan`, {
-        method: 'POST',
-      });
+      const res = await api.libraries.triggerLibraryScan(library.id);
       for (const task of res.tasks) {
         prevActiveIdsRef.current.add(task.id);
       }
@@ -312,6 +316,7 @@ export function LibrariesPage() {
               }}
               onDeleteLibrary={() => setDeletingLibrary(library)}
               onScanMount={(mount) => void handleScanMount(mount)}
+              onEditMountSettings={(mount) => setEditingMountSettings(mount)}
               onUnbindMount={(mount) => setUnbindingMount(mount)}
             />
           ))}
@@ -340,6 +345,16 @@ export function LibrariesPage() {
         onConfirm={async (payload) => {
           if (!pickerLibrary) return;
           await createMountMutation.mutateAsync({ libraryId: pickerLibrary.id, payload });
+        }}
+      />
+
+      <MountSettingsModal
+        open={Boolean(editingMountSettings)}
+        mount={editingMountSettings}
+        saving={updateMountMutation.isPending}
+        onClose={() => setEditingMountSettings(null)}
+        onSubmit={async (mountId, payload) => {
+          await updateMountMutation.mutateAsync({ mountId, payload });
         }}
       />
 

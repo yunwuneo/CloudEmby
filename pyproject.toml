@@ -23,6 +23,7 @@ dependencies = [
     "pyyaml>=6.0",
     "python-multipart>=0.0.18",
     "pillow>=11.0",
+    "segno>=1.6",
 ]
 
 [dependency-groups]

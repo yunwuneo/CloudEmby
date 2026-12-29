@@ -9,6 +9,7 @@ from sqlalchemy import (
     CheckConstraint,
     Float,
     ForeignKey,
+    Index,
     String,
     Text,
     UniqueConstraint,
@@ -48,6 +49,11 @@ class DriveDirectory(Base, UUID32PrimaryKeyMixin):
             "external_dir_id_hash",
             name="uq_drive_directories_drive_ext_hash",
         ),
+        Index(
+            "ix_drive_directories_account_path_hash",
+            "drive_account_id",
+            "dir_path_hash",
+        ),
     )
 
     drive_account_id: Mapped[str] = mapped_column(
@@ -64,5 +70,7 @@ class DriveDirectory(Base, UUID32PrimaryKeyMixin):
     external_dir_id: Mapped[str] = mapped_column(Text, nullable=False)
     external_dir_id_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     dir_path: Mapped[str] = mapped_column(Text, nullable=False)
+    dir_path_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    nfo_files_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     remote_mtime: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     last_scanned_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, nullable=False)

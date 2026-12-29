@@ -12,7 +12,6 @@ import time
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 import httpx
@@ -26,7 +25,11 @@ from cloudemby.core.text import sha256_hex, validate_http_url
 from cloudemby.db.models.drive import DriveAccount
 from cloudemby.db.models.media import MediaItem, MediaSubtitle
 from cloudemby.providers.base import DriveError, DriveFileRef
-from cloudemby.providers.factory import DriveAccountSnapshot, create_provider
+from cloudemby.providers.factory import (
+    DriveAccountSnapshot,
+    create_managed_provider,
+    create_provider,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -699,19 +702,13 @@ class AssetProxyService:
 
             account_snapshot = DriveAccountSnapshot.from_account(account)
 
-        async def _persist_creds(updated: dict[str, Any]) -> None:
-            async with self._session_factory() as cred_session:
-                acc = await cred_session.get(DriveAccount, account_id)
-                if acc is not None:
-                    acc.encrypted_credentials = self._cipher.encrypt_json(updated)
-                    await cred_session.commit()
-
         async def _download_and_transcode() -> AssetResult:
-            provider = create_provider(
-                account_snapshot,
+            provider = await create_managed_provider(
+                self._session_factory,
                 self._cipher,
+                account_snapshot,
                 mock_stream_url=self._mock_stream_url,
-                on_credentials_updated=_persist_creds,
+                _provider_builder=create_provider,
             )
             try:
                 raw_bytes = await provider.download_file(file_ref, max_bytes=_MAX_ASSET_BYTES)

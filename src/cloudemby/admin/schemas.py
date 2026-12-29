@@ -67,6 +67,8 @@ class DashboardDriveItem(BaseModel):
     name: str
     provider_type: str
     base_url: str
+    app_id_mask: str | None = None
+    auth_status: Literal["authorized", "expiring_soon", "reauth_required"] | None = None
     is_enabled: bool
     rate_limit_qps: float
     mount_count: int
@@ -78,7 +80,10 @@ class ScanTaskItem(BaseModel):
     library_name: str | None = None
     mount_path: str | None = None
     status: str
+    scan_mode: str = "full"
+    trigger_source: str = "manual"
     scanned_dirs: int
+    skipped_dirs: int = 0
     added_files: int
     updated_files: int
     unavailable_files: int
@@ -110,6 +115,9 @@ class DriveItem(BaseModel):
     auth_mode: str
     has_credentials: bool
     credential_mask: str
+    app_id_mask: str | None = None
+    auth_status: Literal["authorized", "expiring_soon", "reauth_required"] | None = None
+    token_expires_at: str | None = None
     username_hint: str | None = None
     rate_limit_qps: float
     is_enabled: bool
@@ -127,7 +135,7 @@ class DriveCreateRequest(BaseModel):
     provider_type: Literal["mock", "openlist", "115_open"]
     base_url: str = ""
     public_base_url: str | None = None
-    auth_mode: Literal["token", "password", "mock"] = "token"
+    auth_mode: Literal["token", "password", "mock", "pkce_oauth"] = "token"
     token: str | None = None
     username: str | None = None
     password: str | None = None
@@ -140,12 +148,42 @@ class DriveUpdateRequest(BaseModel):
     provider_type: Literal["mock", "openlist", "115_open"] | None = None
     base_url: str | None = None
     public_base_url: str | None = None
-    auth_mode: Literal["token", "password", "mock"] | None = None
+    auth_mode: Literal["token", "password", "mock", "pkce_oauth"] | None = None
     token: str | None = None
     username: str | None = None
     password: str | None = None
     rate_limit_qps: float | None = Field(default=None, ge=0.5, le=50.0)
     is_enabled: bool | None = None
+
+
+class Drive115AuthStartRequest(BaseModel):
+    drive_id: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    app_id: str | None = Field(default=None, max_length=128)
+    rate_limit_qps: float | None = Field(default=None, ge=0.5, le=3.0)
+
+
+class Drive115AuthStartResponse(BaseModel):
+    session_id: str
+    mode: Literal["create", "reauth"]
+    qr_image_data_url: str
+    expires_at: str
+    poll_interval_ms: int
+
+
+class Drive115AuthStatusResponse(BaseModel):
+    session_id: str
+    status: Literal[
+        "waiting",
+        "scanned",
+        "authorized",
+        "expired",
+        "canceled",
+        "failed",
+    ]
+    message: str
+    expires_at: str
+    drive: DriveItem | None = None
 
 
 class DriveTestRequest(BaseModel):
@@ -177,6 +215,8 @@ class BrowseEntry(BaseModel):
 class DriveBrowseResponse(BaseModel):
     path: str
     parent_path: str | None = None
+    external_id: str
+    parent_external_id: str | None = None
     entries: list[BrowseEntry]
 
 
@@ -191,6 +231,9 @@ class MountItem(BaseModel):
     drive_type: str
     root_external_id: str
     root_path: str
+    scan_mode: Literal["full", "incremental"] = "full"
+    scan_interval_minutes: int = 0
+    next_scheduled_scan_at: str | None = None
     last_scanned_at: str | None = None
     latest_scan: ScanTaskItem | None = None
 
@@ -226,6 +269,17 @@ class MountCreateRequest(BaseModel):
     drive_account_id: str = Field(min_length=1, max_length=32)
     root_external_id: str = "/"
     root_path: str = "/"
+    scan_mode: Literal["full", "incremental"] = "incremental"
+    scan_interval_minutes: Literal[0, 15, 30, 60, 360, 1440] = 0
+
+
+class MountUpdateRequest(BaseModel):
+    scan_mode: Literal["full", "incremental"] | None = None
+    scan_interval_minutes: Literal[0, 15, 30, 60, 360, 1440] | None = None
+
+
+class ScanTriggerRequest(BaseModel):
+    scan_mode: Literal["full", "incremental"] | None = None
 
 
 class ScanTaskListResponse(BaseModel):

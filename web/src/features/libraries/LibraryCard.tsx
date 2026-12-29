@@ -22,6 +22,7 @@ interface LibraryCardProps {
   onEditLibrary: () => void;
   onDeleteLibrary: () => void;
   onScanMount: (mount: MountItem) => void;
+  onEditMountSettings: (mount: MountItem) => void;
   onUnbindMount: (mount: MountItem) => void;
 }
 
@@ -35,6 +36,7 @@ export function LibraryCard({
   onEditLibrary,
   onDeleteLibrary,
   onScanMount,
+  onEditMountSettings,
   onUnbindMount,
 }: LibraryCardProps) {
   const isMovie = library.collection_type === 'movies';
@@ -130,7 +132,7 @@ export function LibraryCard({
               <tr>
                 <TableHeaderCell>所属网盘</TableHeaderCell>
                 <TableHeaderCell>远端路径</TableHeaderCell>
-                <TableHeaderCell>最近扫描</TableHeaderCell>
+                <TableHeaderCell>扫描策略</TableHeaderCell>
                 <TableHeaderCell>扫描状态与进度</TableHeaderCell>
                 <TableHeaderCell className="text-right">操作</TableHeaderCell>
               </tr>
@@ -143,6 +145,7 @@ export function LibraryCard({
                   activeTask={activeTaskByMountId.get(mount.id) ?? null}
                   triggering={triggeringMountId === mount.id}
                   onScan={() => onScanMount(mount)}
+                  onEditSettings={() => onEditMountSettings(mount)}
                   onUnbind={() => onUnbindMount(mount)}
                 />
               ))}

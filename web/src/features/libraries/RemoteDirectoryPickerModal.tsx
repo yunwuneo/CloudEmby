@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { Link } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   AlertCircle,
@@ -9,13 +10,27 @@ import {
   RefreshCw,
   Search,
 } from 'lucide-react';
-import { apiRequest, buildQuery, getErrorMessage } from '../../lib/api-client';
+import { ApiError, api, getErrorMessage } from '../../lib/api-client';
 import { formatBytes, formatDateTime } from '../../lib/format';
-import type { BrowseEntry, DriveBrowseResponse, DriveItem } from '../../types/admin';
+import type {
+  BrowseEntry,
+  DriveItem,
+  MountCreateRequest,
+  ScanIntervalMinutes,
+  ScanMode,
+} from '../../types/admin';
 import { cn } from '../../lib/cn';
 import { Modal } from '../../components/ui/Modal';
 import { Button } from '../../components/ui/Button';
+import { SegmentedControl } from '../../components/ui/SegmentedControl';
 import { Select } from '../../components/ui/Select';
+import { SCAN_INTERVAL_OPTIONS, SCAN_MODE_OPTIONS } from './scanStrategy';
+
+interface DirStackItem {
+  label: string;
+  path: string;
+  externalId: string;
+}
 
 interface RemoteDirectoryPickerModalProps {
   open: boolean;
@@ -23,23 +38,14 @@ interface RemoteDirectoryPickerModalProps {
   drives: DriveItem[];
   mounting: boolean;
   onClose: () => void;
-  onConfirm: (payload: {
-    drive_account_id: string;
-    root_external_id: string;
-    root_path: string;
-  }) => Promise<void>;
+  onConfirm: (payload: MountCreateRequest) => Promise<void>;
 }
 
-function splitBreadcrumbs(path: string): { label: string; path: string }[] {
-  const clean = path.trim() || '/';
-  const parts = clean.split('/').filter(Boolean);
-  const crumbs: { label: string; path: string }[] = [{ label: '根目录', path: '/' }];
-  let acc = '';
-  for (const part of parts) {
-    acc += `/${part}`;
-    crumbs.push({ label: part, path: acc });
+function createRootStack(drive?: DriveItem): DirStackItem[] {
+  if (drive?.provider_type === '115_open') {
+    return [{ label: '/', path: '/', externalId: '0' }];
   }
-  return crumbs;
+  return [{ label: '根目录', path: '/', externalId: '/' }];
 }
 
 export function RemoteDirectoryPickerModal({
@@ -52,8 +58,9 @@ export function RemoteDirectoryPickerModal({
 }: RemoteDirectoryPickerModalProps) {
   const enabledDrives = useMemo(() => drives.filter((d) => d.is_enabled), [drives]);
   const [selectedDriveId, setSelectedDriveId] = useState('');
-  const [currentPath, setCurrentPath] = useState('/');
-  const [currentExternalId, setCurrentExternalId] = useState('/');
+  const [dirStack, setDirStack] = useState<DirStackItem[]>([{ label: '根目录', path: '/', externalId: '/' }]);
+  const [scanMode, setScanMode] = useState<ScanMode>('incremental');
+  const [scanInterval, setScanInterval] = useState<ScanIntervalMinutes>(0);
   const [filterText, setFilterText] = useState('');
   const [highlightedIndex, setHighlightedIndex] = useState(0);
   const listRef = useRef<HTMLDivElement>(null);
@@ -63,13 +70,22 @@ export function RemoteDirectoryPickerModal({
   useEffect(() => {
     const justOpened = open && !prevOpenRef.current;
     prevOpenRef.current = open;
-    if (!open) return;
+    if (!open) {
+      setSelectedDriveId('');
+      setDirStack(createRootStack(undefined));
+      setScanMode('incremental');
+      setScanInterval(0);
+      setFilterText('');
+      setHighlightedIndex(0);
+      return;
+    }
 
     if (justOpened) {
-      const defaultDrive = enabledDrives[0]?.id ?? '';
-      setSelectedDriveId(defaultDrive);
-      setCurrentPath('/');
-      setCurrentExternalId('/');
+      const defaultDrive = enabledDrives[0];
+      setSelectedDriveId(defaultDrive?.id ?? '');
+      setDirStack(createRootStack(defaultDrive));
+      setScanMode('incremental');
+      setScanInterval(0);
       setFilterText('');
       setHighlightedIndex(0);
       return;
@@ -77,21 +93,27 @@ export function RemoteDirectoryPickerModal({
 
     const stillAvailable = enabledDrives.some((d) => d.id === selectedDriveId);
     if (!stillAvailable) {
-      const nextDrive = enabledDrives[0]?.id ?? '';
-      setSelectedDriveId(nextDrive);
-      setCurrentPath('/');
-      setCurrentExternalId('/');
+      const nextDrive = enabledDrives[0];
+      setSelectedDriveId(nextDrive?.id ?? '');
+      setDirStack(createRootStack(nextDrive));
       setFilterText('');
       setHighlightedIndex(0);
     }
   }, [open, enabledDrives, selectedDriveId]);
 
+  const selectedDrive = useMemo(
+    () => enabledDrives.find((d) => d.id === selectedDriveId),
+    [enabledDrives, selectedDriveId],
+  );
+  const is115 = selectedDrive?.provider_type === '115_open';
+
+  const currentStackItem = dirStack[dirStack.length - 1] ?? createRootStack(selectedDrive)[0];
+  const currentPath = currentStackItem.path;
+  const currentExternalId = currentStackItem.externalId;
+
   const { data, isFetching, isError, error, refetch } = useQuery({
-    queryKey: ['drive-browse', selectedDriveId, currentPath],
-    queryFn: () =>
-      apiRequest<DriveBrowseResponse>(
-        `/api/admin/drives/${selectedDriveId}/browse${buildQuery({ path: currentPath })}`,
-      ),
+    queryKey: ['drive-browse', selectedDriveId, currentExternalId, currentPath],
+    queryFn: () => api.drives.browse(selectedDriveId, currentPath, currentExternalId),
     enabled: open && Boolean(selectedDriveId),
     staleTime: 10_000,
     retry: 0,
@@ -107,23 +129,23 @@ export function RemoteDirectoryPickerModal({
     };
   }, [data?.entries, filterText]);
 
-  const hasParent = Boolean(data?.parent_path !== null && data?.parent_path !== undefined && currentPath !== '/');
+  const hasParent = dirStack.length > 1;
 
-  type NavItem = { kind: 'parent'; path: string } | { kind: 'dir'; entry: BrowseEntry };
+  type NavItem = { kind: 'parent' } | { kind: 'dir'; entry: BrowseEntry };
   const navItems: NavItem[] = useMemo(() => {
     const items: NavItem[] = [];
-    if (hasParent && data?.parent_path) {
-      items.push({ kind: 'parent', path: data.parent_path });
+    if (hasParent) {
+      items.push({ kind: 'parent' });
     }
     for (const d of dirs) {
       items.push({ kind: 'dir', entry: d });
     }
     return items;
-  }, [hasParent, data?.parent_path, dirs]);
+  }, [hasParent, dirs]);
 
   useEffect(() => {
     setHighlightedIndex(0);
-  }, [currentPath, selectedDriveId, filterText]);
+  }, [currentPath, currentExternalId, selectedDriveId, filterText]);
 
   useEffect(() => {
     if (!open || isFetching || navItems.length === 0) return;
@@ -131,14 +153,33 @@ export function RemoteDirectoryPickerModal({
     optionEl?.scrollIntoView({ block: 'nearest' });
   }, [open, isFetching, highlightedIndex, navItems.length, optionIdPrefix]);
 
-  const navigateTo = (path: string, externalId?: string) => {
-    const normalized = path || '/';
-    setCurrentPath(normalized);
-    setCurrentExternalId(externalId || normalized);
+  const focusListAfterNav = () => {
     setFilterText('');
     window.requestAnimationFrame(() => {
       listRef.current?.focus();
     });
+  };
+
+  const enterDir = (entry: BrowseEntry) => {
+    setDirStack((prev) => [
+      ...prev,
+      {
+        label: entry.name,
+        path: entry.path,
+        externalId: entry.external_id || entry.path,
+      },
+    ]);
+    focusListAfterNav();
+  };
+
+  const goParent = () => {
+    setDirStack((prev) => (prev.length > 1 ? prev.slice(0, prev.length - 1) : prev));
+    focusListAfterNav();
+  };
+
+  const jumpToBreadcrumb = (targetIndex: number) => {
+    setDirStack((prev) => prev.slice(0, targetIndex + 1));
+    focusListAfterNav();
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -160,30 +201,40 @@ export function RemoteDirectoryPickerModal({
       if (!item) return;
       event.preventDefault();
       if (item.kind === 'parent') {
-        navigateTo(item.path, item.path);
+        goParent();
       } else {
-        navigateTo(item.entry.path, item.entry.external_id);
+        enterDir(item.entry);
       }
       return;
     }
-    if (event.key === 'Backspace' && !isInput && hasParent && data?.parent_path) {
+    if (event.key === 'Backspace' && !isInput && hasParent) {
       event.preventDefault();
-      navigateTo(data.parent_path, data.parent_path);
+      goParent();
     }
   };
 
-  const breadcrumbs = splitBreadcrumbs(data?.path ?? currentPath);
   const activeOptionId =
     !isFetching && !isError && navItems.length > 0 && highlightedIndex < navItems.length
       ? `${optionIdPrefix}-opt-${highlightedIndex}`
       : undefined;
 
+  const displayedCid = data?.external_id || currentExternalId;
+  const displayedPath = data?.path || currentPath;
+
+  const isAuthError =
+    isError &&
+    is115 &&
+    ((error instanceof ApiError && error.status === 424) ||
+      /授权|过期|重新扫码|token|unauthorized/i.test(getErrorMessage(error, '')));
+
   const handleConfirm = async () => {
     if (!selectedDriveId) return;
     await onConfirm({
       drive_account_id: selectedDriveId,
-      root_external_id: currentExternalId || data?.path || currentPath,
+      root_external_id: data?.external_id || currentExternalId,
       root_path: data?.path || currentPath,
+      scan_mode: scanMode,
+      scan_interval_minutes: scanInterval,
     });
   };
 
@@ -199,11 +250,16 @@ export function RemoteDirectoryPickerModal({
           <div className="min-w-0 flex-1 text-[12px] text-ink-secondary">
             <span>当前将挂载：</span>
             <span
-              title={data?.path ?? currentPath}
+              title={displayedPath}
               className="font-mono text-ink-primary break-all"
             >
-              {data?.path ?? currentPath}
+              {displayedPath}
             </span>
+            {is115 && (
+              <span className="ml-1.5 font-mono text-[11px] text-ink-muted">
+                (CID: {displayedCid})
+              </span>
+            )}
           </div>
           <div className="flex shrink-0 items-center justify-end gap-2">
             <Button variant="secondary" onClick={onClose} disabled={mounting}>
@@ -230,9 +286,10 @@ export function RemoteDirectoryPickerModal({
               value={selectedDriveId}
               disabled={enabledDrives.length === 0}
               onChange={(e) => {
-                setSelectedDriveId(e.target.value);
-                setCurrentPath('/');
-                setCurrentExternalId('/');
+                const nextId = e.target.value;
+                const nextDrive = enabledDrives.find((d) => d.id === nextId);
+                setSelectedDriveId(nextId);
+                setDirStack(createRootStack(nextDrive));
                 setFilterText('');
               }}
               options={
@@ -264,17 +321,20 @@ export function RemoteDirectoryPickerModal({
         {/* Breadcrumb bar */}
         <div className="flex items-center justify-between gap-2 rounded-lg border border-border-default bg-surface-subtle px-3 py-1.5">
           <nav aria-label="目录面包屑" className="flex min-w-0 flex-wrap items-center gap-0.5 text-[12.5px]">
-            {breadcrumbs.map((crumb, idx) => {
-              const isLast = idx === breadcrumbs.length - 1;
+            {dirStack.map((crumb, idx) => {
+              const isLast = idx === dirStack.length - 1;
               return (
-                <span key={crumb.path} className="inline-flex min-w-0 items-center gap-0.5">
+                <span
+                  key={`${crumb.externalId}-${crumb.path}-${idx}`}
+                  className="inline-flex min-w-0 items-center gap-0.5"
+                >
                   {idx > 0 && (
                     <ChevronRight className="h-3.5 w-3.5 shrink-0 text-ink-disabled" strokeWidth={1.75} />
                   )}
                   <button
                     type="button"
                     disabled={isLast}
-                    onClick={() => navigateTo(crumb.path, crumb.path)}
+                    onClick={() => jumpToBreadcrumb(idx)}
                     className={cn(
                       'max-w-[160px] truncate rounded px-1.5 py-0.5 font-mono text-[12px] transition-colors',
                       isLast
@@ -289,16 +349,23 @@ export function RemoteDirectoryPickerModal({
             })}
           </nav>
 
-          <button
-            type="button"
-            onClick={() => void refetch()}
-            title="刷新当前目录"
-            aria-label="刷新当前目录"
-            disabled={isFetching || !selectedDriveId}
-            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-muted hover:bg-surface-hover hover:text-ink-primary disabled:opacity-40"
-          >
-            <RefreshCw className={cn('h-3.5 w-3.5', isFetching && 'animate-spin')} strokeWidth={1.75} />
-          </button>
+          <div className="flex shrink-0 items-center gap-2">
+            {is115 && (
+              <span className="rounded border border-border-default bg-surface px-1.5 py-0.5 font-mono text-[11px] text-ink-muted tabular-nums">
+                CID: {displayedCid}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => void refetch()}
+              title="刷新当前目录"
+              aria-label="刷新当前目录"
+              disabled={isFetching || !selectedDriveId}
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-muted hover:bg-surface-hover hover:text-ink-primary disabled:opacity-40"
+            >
+              <RefreshCw className={cn('h-3.5 w-3.5', isFetching && 'animate-spin')} strokeWidth={1.75} />
+            </button>
+          </div>
         </div>
 
         {/* Entry list */}
@@ -309,7 +376,7 @@ export function RemoteDirectoryPickerModal({
           role="listbox"
           aria-activedescendant={activeOptionId}
           aria-label="远程目录列表，支持方向键选择、回车进入、退格返回上级"
-          className="h-[300px] overflow-y-auto rounded-lg border border-border-default bg-surface focus-visible:outline-2 focus-visible:outline-accent"
+          className="h-[268px] overflow-y-auto rounded-lg border border-border-default bg-surface focus-visible:outline-2 focus-visible:outline-accent"
         >
           {enabledDrives.length === 0 ? (
             <div className="flex h-full items-center justify-center px-6 text-center text-[13px] text-ink-muted">
@@ -328,9 +395,20 @@ export function RemoteDirectoryPickerModal({
               <p className="max-w-sm text-[12px] text-ink-secondary">
                 {getErrorMessage(error, '无法列举远端目录，可能触发了上游限流或超时')}
               </p>
-              <Button variant="secondary" size="sm" onClick={() => void refetch()} className="mt-1">
-                重试
-              </Button>
+              <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                <Button variant="secondary" size="sm" onClick={() => void refetch()}>
+                  重试
+                </Button>
+                {isAuthError && (
+                  <Link
+                    to="/drives"
+                    onClick={onClose}
+                    className="inline-flex h-[32px] items-center rounded-md border border-accent-border bg-accent-soft px-3 text-[12px] font-medium text-accent-text transition-colors hover:bg-accent-soft/80"
+                  >
+                    前往网盘管理重新扫码 →
+                  </Link>
+                )}
+              </div>
             </div>
           ) : navItems.length === 0 && files.length === 0 ? (
             <div className="flex h-full items-center justify-center px-6 text-center text-[13px] text-ink-muted">
@@ -349,7 +427,7 @@ export function RemoteDirectoryPickerModal({
                       role="option"
                       aria-selected={active}
                       onClick={() => setHighlightedIndex(idx)}
-                      onDoubleClick={() => navigateTo(item.path, item.path)}
+                      onDoubleClick={goParent}
                       className={cn(
                         'flex w-full cursor-pointer items-center gap-2.5 px-3.5 py-2.5 text-left text-[13px] transition-colors',
                         active ? 'bg-accent-soft text-ink-primary' : 'text-ink-secondary hover:bg-surface-hover',
@@ -370,7 +448,7 @@ export function RemoteDirectoryPickerModal({
                     role="option"
                     aria-selected={active}
                     onClick={() => setHighlightedIndex(idx)}
-                    onDoubleClick={() => navigateTo(entry.path, entry.external_id)}
+                    onDoubleClick={() => enterDir(entry)}
                     className={cn(
                       'group flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 transition-colors',
                       active ? 'bg-accent-soft' : 'hover:bg-surface-hover',
@@ -400,7 +478,7 @@ export function RemoteDirectoryPickerModal({
                         aria-hidden="true"
                         onClick={(e) => {
                           e.stopPropagation();
-                          navigateTo(entry.path, entry.external_id);
+                          enterDir(entry);
                         }}
                         className="rounded px-2 py-0.5 text-[11.5px] font-medium text-accent-text opacity-80 hover:bg-accent-soft hover:opacity-100"
                       >
@@ -434,6 +512,33 @@ export function RemoteDirectoryPickerModal({
               )}
             </div>
           )}
+        </div>
+
+        {/* Embedded scan strategy config bar */}
+        <div className="grid grid-cols-1 gap-3 rounded-lg border border-border-subtle bg-surface-subtle/60 p-3 sm:grid-cols-2">
+          <div className="space-y-1.5">
+            <div className="text-[12.5px] font-medium text-ink-secondary">扫描模式</div>
+            <SegmentedControl<ScanMode>
+              size="sm"
+              ariaLabel="扫描模式"
+              value={scanMode}
+              onChange={setScanMode}
+              options={SCAN_MODE_OPTIONS}
+            />
+            <p className="text-[11.5px] leading-relaxed text-ink-muted">
+              {scanMode === 'incremental'
+                ? '对比目录修改时间，跳过未变动目录与文件'
+                : '强制遍历全部子目录并全量校对文件状态'}
+            </p>
+          </div>
+          <div>
+            <Select
+              label="定时自动扫描"
+              value={String(scanInterval)}
+              onChange={(e) => setScanInterval(Number(e.target.value) as ScanIntervalMinutes)}
+              options={SCAN_INTERVAL_OPTIONS}
+            />
+          </div>
         </div>
 
         <p className="text-[11.5px] text-ink-muted">

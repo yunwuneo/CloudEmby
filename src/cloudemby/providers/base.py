@@ -9,6 +9,7 @@ from datetime import datetime
 from typing import Any
 
 CredentialsUpdatedCallback = Callable[[dict[str, Any]], Awaitable[None]]
+CredentialsLoaderCallback = Callable[[], Awaitable[dict[str, Any] | None]]
 
 
 class DriveError(RuntimeError):
@@ -73,13 +74,16 @@ class CloudDriveProvider(ABC):
     """Abstract base class for all cloud drive adapters."""
 
     provider_type: str
+    supports_dir_mtime_pruning: bool = False
 
     def __init__(
         self,
         *,
         on_credentials_updated: CredentialsUpdatedCallback | None = None,
+        load_credentials: CredentialsLoaderCallback | None = None,
     ) -> None:
         self._on_credentials_updated = on_credentials_updated
+        self._load_credentials = load_credentials
 
     @abstractmethod
     async def test_connection(self) -> ConnectionCheckResult:
