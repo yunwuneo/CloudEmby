@@ -1,0 +1,149 @@
+/* CloudEmby Cinema Ops Console — Dual-Theme Design Tokens */
+
+:root {
+  --ce-font-sans: "Inter", "HarmonyOS Sans SC", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --ce-font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, "Cascadia Code",
+    Menlo, Monaco, Consolas, monospace;
+}
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* Surface 层级（由深至浅微抬升） */
+  --bg-canvas: #0A0B0D;
+  --bg-canvas-header: rgba(10, 11, 13, 0.88);
+  --bg-sidebar: #0E1013;
+  --bg-surface: #131519;
+  --bg-surface-elevated: #1A1D23;
+  --bg-surface-hover: #21252D;
+  --bg-surface-subtle: #101216;
+  --bg-overlay: rgba(5, 6, 8, 0.72);
+  --dot-grid-color: rgba(255, 255, 255, 0.035);
+
+  /* Border 边框层级（统一 1px） */
+  --border-subtle: rgba(255, 255, 255, 0.06);
+  --border-default: rgba(255, 255, 255, 0.10);
+  --border-strong: rgba(255, 255, 255, 0.18);
+
+  /* Typography 文字层级 */
+  --text-primary: #F3F4F6;
+  --text-secondary: #A1A7B3;
+  --text-muted: #7D8494;
+  --text-disabled: #545B69;
+
+  /* Brand & Focus Accent（Cinema Emerald） */
+  --accent: #2EC486;
+  --accent-hover: #3AD495;
+  --accent-text: #34D399;
+  --accent-soft: rgba(46, 196, 134, 0.12);
+  --accent-border: rgba(46, 196, 134, 0.30);
+
+  /* Primary Button（高对比冷静主按钮） */
+  --btn-primary-bg: #F3F4F6;
+  --btn-primary-hover: #E2E5EA;
+  --btn-primary-text: #0A0B0D;
+
+  /* Semantic Status 语义状态 */
+  --status-ok: #22C55E;
+  --status-ok-bg: rgba(34, 197, 94, 0.12);
+  --status-ok-text: #4ADE80;
+  --status-ok-border: rgba(34, 197, 94, 0.28);
+
+  --status-warn: #F59E0B;
+  --status-warn-bg: rgba(245, 158, 11, 0.12);
+  --status-warn-text: #FBBF24;
+  --status-warn-border: rgba(245, 158, 11, 0.28);
+
+  --status-info: #38BDF8;
+  --status-info-bg: rgba(56, 189, 248, 0.12);
+  --status-info-text: #7DD3FC;
+  --status-info-border: rgba(56, 189, 248, 0.28);
+
+  --status-danger: #EF4444;
+  --status-danger-hover: #DC2626;
+  --status-danger-bg: rgba(239, 68, 68, 0.12);
+  --status-danger-text: #F87171;
+  --status-danger-border: rgba(239, 68, 68, 0.28);
+
+  --status-muted: #7D8494;
+  --status-muted-bg: rgba(125, 132, 148, 0.14);
+  --status-muted-text: #A1A7B3;
+  --status-muted-border: rgba(125, 132, 148, 0.24);
+
+  /* Elevation 阴影 */
+  --ce-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --ce-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --ce-shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.60);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  /* Surface 层级（冷白画布 + 纯白卡片） */
+  --bg-canvas: #F5F6F7;
+  --bg-canvas-header: rgba(245, 246, 247, 0.88);
+  --bg-sidebar: #EFEFF1;
+  --bg-surface: #FFFFFF;
+  --bg-surface-elevated: #FFFFFF;
+  --bg-surface-hover: #F1F3F5;
+  --bg-surface-subtle: #F7F8FA;
+  --bg-overlay: rgba(15, 23, 42, 0.36);
+  --dot-grid-color: rgba(15, 23, 42, 0.045);
+
+  /* Border 边框层级 */
+  --border-subtle: rgba(15, 23, 42, 0.06);
+  --border-default: rgba(15, 23, 42, 0.11);
+  --border-strong: rgba(15, 23, 42, 0.20);
+
+  /* Typography 文字层级 */
+  --text-primary: #111318;
+  --text-secondary: #4B5262;
+  --text-muted: #61697A;
+  --text-disabled: #9AA1B0;
+
+  /* Brand & Focus Accent（Deep Architectural Emerald） */
+  --accent: #0E8A5B;
+  --accent-hover: #0B744C;
+  --accent-text: #0B704A;
+  --accent-soft: rgba(14, 138, 91, 0.10);
+  --accent-border: rgba(14, 138, 91, 0.28);
+
+  /* Primary Button */
+  --btn-primary-bg: #111318;
+  --btn-primary-hover: #252A34;
+  --btn-primary-text: #FFFFFF;
+
+  /* Semantic Status 语义状态 */
+  --status-ok: #16A34A;
+  --status-ok-bg: rgba(22, 163, 74, 0.10);
+  --status-ok-text: #147537;
+  --status-ok-border: rgba(22, 163, 74, 0.26);
+
+  --status-warn: #D97706;
+  --status-warn-bg: rgba(217, 119, 6, 0.10);
+  --status-warn-text: #B45309;
+  --status-warn-border: rgba(217, 119, 6, 0.26);
+
+  --status-info: #0284C7;
+  --status-info-bg: rgba(2, 132, 199, 0.10);
+  --status-info-text: #0369A1;
+  --status-info-border: rgba(2, 132, 199, 0.26);
+
+  --status-danger: #DC2626;
+  --status-danger-hover: #B91C1C;
+  --status-danger-bg: rgba(220, 38, 38, 0.10);
+  --status-danger-text: #B91C1C;
+  --status-danger-border: rgba(220, 38, 38, 0.26);
+
+  --status-muted: #666E80;
+  --status-muted-bg: rgba(102, 110, 128, 0.12);
+  --status-muted-text: #4B5262;
+  --status-muted-border: rgba(102, 110, 128, 0.22);
+
+  /* Elevation 阴影 */
+  --ce-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --ce-shadow-md: 0 8px 24px rgba(15, 23, 42, 0.08);
+  --ce-shadow-lg: 0 16px 48px rgba(15, 23, 42, 0.14);
+}

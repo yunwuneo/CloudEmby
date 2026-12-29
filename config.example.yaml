@@ -1,0 +1,36 @@
+# CloudEmby 配置示例（零敏感信息）
+# 复制为 config.yaml 后按需修改；环境变量 CLOUDEMBY_* 优先级高于本文件。
+
+server:
+  host: "0.0.0.0"
+  port: 8096
+  server_name: "CloudEmby"
+  data_dir: "./data"
+  enable_public_users: true
+
+database:
+  # 默认使用 SQLite（自动启用 WAL 与外键约束）
+  database_url: "sqlite+aiosqlite:///./data/cloudemby.db"
+  # 切换到 PostgreSQL 示例：
+  # database_url: "postgresql+asyncpg://cloudemby:••••••••@db.example.com:5432/cloudemby"
+
+auth:
+  # 用于加密存储网盘凭证的主密钥；留空时自动生成并持久化至 data_dir/.secret_key（0600）
+  secret_key: ""
+  # 首次启动引导管理员账号；admin_password 留空时自动生成高熵随机密码并在首次启动日志提示
+  admin_username: "admin"
+  admin_password: ""
+
+cache:
+  # 302 直链缓存 TTL（秒），允许范围 900-1800（15-30 分钟）
+  redirect_cache_ttl: 1200
+  # 直链 LRU 缓存最大条数
+  cache_max_entries: 4096
+  # 海报与字幕磁盘缓存上限（MB）
+  asset_cache_max_mb: 512
+
+mock_seed:
+  # 首次启动且无媒体库时自动注入 Mock 网盘与示例双源电影/剧集
+  seed_mock: true
+  # Mock 网盘播放测试视频直链；留空时自动使用本机内置 /mock-media/* 资源，填入 http(s):// 可覆盖为自定义直链
+  mock_stream_url: ""

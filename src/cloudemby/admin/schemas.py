@@ -1,0 +1,427 @@
+"""Pydantic schemas strictly matching docs/ADMIN_API_CONTRACT.md."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+# ── 1. Health & Auth ──────────────────────────────────────────────────────────
+
+
+class AuthInfoResponse(BaseModel):
+    server_id: str
+    server_name: str
+    version: str
+
+
+class AdminLoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=1)
+
+
+class AuthUserSummary(BaseModel):
+    id: str
+    username: str
+    is_admin: bool
+    is_active: bool
+
+
+class AdminLoginResponse(BaseModel):
+    token: str
+    expires_at: str | None = None
+    user: AuthUserSummary
+
+
+class OkResponse(BaseModel):
+    ok: bool = True
+
+
+# ── 2. Dashboard ──────────────────────────────────────────────────────────────
+
+
+class DashboardCounts(BaseModel):
+    libraries: int
+    media_items: int
+    movies: int
+    series: int
+    episodes: int
+    media_files: int
+    subtitles: int
+    drives_total: int
+    drives_enabled: int
+    users_total: int
+
+
+class DashboardCache(BaseModel):
+    entries: int
+    maxsize: int
+    hits: int
+    misses: int
+    hit_rate: float | None = None
+    ttl_seconds: int
+
+
+class DashboardDriveItem(BaseModel):
+    id: str
+    name: str
+    provider_type: str
+    base_url: str
+    is_enabled: bool
+    rate_limit_qps: float
+    mount_count: int
+
+
+class ScanTaskItem(BaseModel):
+    id: str
+    library_mount_id: str | None = None
+    library_name: str | None = None
+    mount_path: str | None = None
+    status: str
+    scanned_dirs: int
+    added_files: int
+    updated_files: int
+    unavailable_files: int
+    error_message: str | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+
+
+class DashboardResponse(BaseModel):
+    server_id: str
+    server_name: str
+    version: str
+    db_backend: str
+    counts: DashboardCounts
+    cache: DashboardCache
+    drives: list[DashboardDriveItem]
+    recent_scans: list[ScanTaskItem]
+
+
+# ── 3. Drives ─────────────────────────────────────────────────────────────────
+
+
+class DriveItem(BaseModel):
+    id: str
+    name: str
+    provider_type: str
+    base_url: str
+    public_base_url: str | None = None
+    auth_mode: str
+    has_credentials: bool
+    credential_mask: str
+    username_hint: str | None = None
+    rate_limit_qps: float
+    is_enabled: bool
+    mount_count: int
+    created_at: str
+    updated_at: str
+
+
+class DriveListResponse(BaseModel):
+    items: list[DriveItem]
+
+
+class DriveCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    provider_type: Literal["mock", "openlist", "115_open"]
+    base_url: str = ""
+    public_base_url: str | None = None
+    auth_mode: Literal["token", "password", "mock"] = "token"
+    token: str | None = None
+    username: str | None = None
+    password: str | None = None
+    rate_limit_qps: float = Field(default=2.0, ge=0.5, le=50.0)
+    is_enabled: bool = True
+
+
+class DriveUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    provider_type: Literal["mock", "openlist", "115_open"] | None = None
+    base_url: str | None = None
+    public_base_url: str | None = None
+    auth_mode: Literal["token", "password", "mock"] | None = None
+    token: str | None = None
+    username: str | None = None
+    password: str | None = None
+    rate_limit_qps: float | None = Field(default=None, ge=0.5, le=50.0)
+    is_enabled: bool | None = None
+
+
+class DriveTestRequest(BaseModel):
+    drive_id: str | None = None
+    provider_type: Literal["mock", "openlist", "115_open"] | None = None
+    base_url: str | None = None
+    public_base_url: str | None = None
+    auth_mode: Literal["token", "password", "mock"] | None = None
+    token: str | None = None
+    username: str | None = None
+    password: str | None = None
+
+
+class DriveTestResponse(BaseModel):
+    ok: bool
+    latency_ms: int
+    message: str
+
+
+class BrowseEntry(BaseModel):
+    name: str
+    path: str
+    external_id: str
+    is_dir: bool
+    size: int
+    modified_at: str | None = None
+
+
+class DriveBrowseResponse(BaseModel):
+    path: str
+    parent_path: str | None = None
+    entries: list[BrowseEntry]
+
+
+# ── 4. Libraries, Mounts & Scans ──────────────────────────────────────────────
+
+
+class MountItem(BaseModel):
+    id: str
+    library_id: str
+    drive_account_id: str
+    drive_name: str
+    drive_type: str
+    root_external_id: str
+    root_path: str
+    last_scanned_at: str | None = None
+    latest_scan: ScanTaskItem | None = None
+
+
+class LibraryItem(BaseModel):
+    id: str
+    name: str
+    collection_type: str
+    sort_order: int
+    item_count: int
+    file_count: int
+    mounts: list[MountItem]
+    created_at: str
+    updated_at: str
+
+
+class LibraryListResponse(BaseModel):
+    items: list[LibraryItem]
+
+
+class LibraryCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    collection_type: Literal["movies", "tvshows"]
+    sort_order: int = 0
+
+
+class LibraryUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    sort_order: int | None = None
+
+
+class MountCreateRequest(BaseModel):
+    drive_account_id: str = Field(min_length=1, max_length=32)
+    root_external_id: str = "/"
+    root_path: str = "/"
+
+
+class ScanTaskListResponse(BaseModel):
+    items: list[ScanTaskItem]
+
+
+class LibraryScanResponse(BaseModel):
+    tasks: list[ScanTaskItem]
+
+
+# ── 5. Media Explorer ─────────────────────────────────────────────────────────
+
+
+class MediaListItem(BaseModel):
+    id: str
+    library_id: str
+    library_name: str
+    item_type: str
+    title: str
+    original_title: str | None = None
+    year: int | None = None
+    tmdb_id: int | None = None
+    match_key: str
+    match_source: str
+    runtime_ticks: int | None = None
+    runtime_source: str
+    source_count: int
+    subtitle_count: int
+    episode_count: int
+    resolutions: list[str]
+    poster_url: str
+    is_available: bool
+    date_added: str
+
+
+class MediaListResponse(BaseModel):
+    items: list[MediaListItem]
+    total: int
+    page: int
+    page_size: int
+
+
+class MediaSubtitleItem(BaseModel):
+    id: str
+    file_name: str
+    codec: str
+    language: str
+    display_title: str
+    is_default: bool
+    is_forced: bool
+
+
+class MediaFileDetail(BaseModel):
+    id: str
+    drive_account_id: str
+    drive_name: str
+    drive_type: str
+    file_name: str
+    file_path: str
+    file_size: int
+    container: str | None = None
+    resolution: str | None = None
+    video_codec: str | None = None
+    audio_codec: str | None = None
+    hdr_type: str | None = None
+    runtime_ticks: int | None = None
+    is_available: bool
+    scrape_status: str
+    subtitles: list[MediaSubtitleItem]
+
+
+class PlayStateDetail(BaseModel):
+    user_id: str
+    username: str
+    position_ticks: int
+    played: bool
+    play_count: int
+    is_favorite: bool
+    last_played_at: str | None = None
+
+
+class EpisodeDetail(BaseModel):
+    id: str
+    season_number: int
+    episode_number: int
+    title: str
+    runtime_ticks: int | None = None
+    source_count: int
+    media_files: list[MediaFileDetail]
+
+
+class SeasonDetail(BaseModel):
+    id: str
+    season_number: int
+    title: str
+    episode_count: int
+    episodes: list[EpisodeDetail]
+
+
+class MediaDetailResponse(BaseModel):
+    id: str
+    library_id: str
+    library_name: str
+    item_type: str
+    title: str
+    original_title: str | None = None
+    year: int | None = None
+    tmdb_id: int | None = None
+    match_key: str
+    match_source: str
+    overview: str | None = None
+    genres: list[str]
+    official_rating: str | None = None
+    community_rating: float | None = None
+    runtime_ticks: int | None = None
+    runtime_source: str
+    poster_url: str
+    backdrop_url: str
+    is_available: bool
+    date_added: str
+    media_files: list[MediaFileDetail]
+    play_states: list[PlayStateDetail]
+    seasons: list[SeasonDetail]
+
+
+# ── 6. Users & Sessions ───────────────────────────────────────────────────────
+
+
+class UserItem(BaseModel):
+    id: str
+    username: str
+    is_admin: bool
+    is_active: bool
+    session_count: int
+    last_active_at: str | None = None
+    created_at: str
+
+
+class UserListResponse(BaseModel):
+    items: list[UserItem]
+
+
+class UserCreateRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=6)
+    is_admin: bool = False
+
+
+class UserPatchRequest(BaseModel):
+    is_active: bool | None = None
+    is_admin: bool | None = None
+
+
+class ResetPasswordRequest(BaseModel):
+    new_password: str = Field(min_length=6)
+    revoke_tokens: bool = True
+
+
+class SessionItem(BaseModel):
+    id: str
+    user_id: str
+    username: str
+    token_scope: str
+    token_hint: str
+    client_name: str | None = None
+    device_name: str | None = None
+    device_id: str | None = None
+    app_version: str | None = None
+    last_used_at: str | None = None
+    expires_at: str | None = None
+    created_at: str
+    is_current: bool
+
+
+class SessionListResponse(BaseModel):
+    items: list[SessionItem]
+
+
+# ── 7. Settings ───────────────────────────────────────────────────────────────
+
+
+class SettingsResponse(BaseModel):
+    server_id: str
+    server_name: str
+    enable_public_users: bool
+    mock_stream_url: str
+    redirect_cache_ttl: int
+    version: str
+    db_backend: str
+    database_location: str
+    data_dir: str
+    cache_dir: str
+
+
+class SettingsUpdateRequest(BaseModel):
+    server_name: str = Field(min_length=1, max_length=128)
+    enable_public_users: bool
+    mock_stream_url: str = ""
+    redirect_cache_ttl: int = Field(ge=900, le=1800)

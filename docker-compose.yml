@@ -1,0 +1,62 @@
+services:
+  cloudemby:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cloudemby:local
+    container_name: cloudemby
+    restart: unless-stopped
+    ports:
+      - "8096:8096"
+    environment:
+      CLOUDEMBY_HOST: "0.0.0.0"
+      CLOUDEMBY_PORT: "8096"
+      CLOUDEMBY_SERVER_NAME: "CloudEmby"
+      CLOUDEMBY_DATA_DIR: "/data"
+      CLOUDEMBY_DATABASE_URL: "sqlite+aiosqlite:////data/cloudemby.db"
+      CLOUDEMBY_ADMIN_USERNAME: "admin"
+      # 首次启动可通过 .env 或环境变量设置强密码；留空时将自动生成 20 位高熵随机密码并输出到启动日志
+      CLOUDEMBY_ADMIN_PASSWORD: "${CLOUDEMBY_ADMIN_PASSWORD:-}"
+      # 可选：网盘凭证加密主密钥；留空时自动生成并持久化到 /data/.secret_key
+      # CLOUDEMBY_SECRET_KEY: "change-me-in-production"
+      CLOUDEMBY_SEED_MOCK: "true"
+
+      # ── 切换 PostgreSQL 示例（需先取消注释并替换为真实连接信息）──────────────
+      # CLOUDEMBY_DATABASE_URL: "postgresql+asyncpg://cloudemby:change-me-in-production@postgres:5432/cloudemby"
+
+      # ── 外置 config.yaml 示例（配合下方 volumes 挂载使用）────────────────────
+      # CLOUDEMBY_CONFIG_FILE: "/app/config.yaml"
+    volumes:
+      # 宿主机目录需对容器用户 (UID 1000) 可写：mkdir -p ./data && chown -R 1000:1000 ./data
+      - ./data:/data
+      # 外置配置文件挂载示例：
+      # - ./config.yaml:/app/config.yaml:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "/app/.venv/bin/python",
+          "-c",
+          "import sys, urllib.request; resp = urllib.request.urlopen('http://127.0.0.1:8096/health', timeout=4); sys.exit(0 if resp.status == 200 else 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  # ── 可选 PostgreSQL 服务示例（切换 PostgreSQL 时取消注释并配置 depends_on）──
+  # postgres:
+  #   image: postgres:16-alpine
+  #   container_name: cloudemby-postgres
+  #   restart: unless-stopped
+  #   environment:
+  #     POSTGRES_DB: cloudemby
+  #     POSTGRES_USER: cloudemby
+  #     POSTGRES_PASSWORD: change-me-in-production
+  #   volumes:
+  #     - ./pgdata:/var/lib/postgresql/data
+  #   healthcheck:
+  #     test: ["CMD-SHELL", "pg_isready -U cloudemby -d cloudemby"]
+  #     interval: 10s
+  #     timeout: 5s
+  #     retries: 5
