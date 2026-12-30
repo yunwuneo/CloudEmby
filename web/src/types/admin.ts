@@ -357,10 +357,14 @@ export interface ScanTaskListResponse {
 // Media
 export type MediaItemType = 'Movie' | 'Series' | 'Season' | 'Episode';
 export type MediaSortField = 'date_added' | 'title' | 'year' | 'source_count';
+export type ScrapeStatus = 'scraped' | 'unscraped' | 'failed';
+export type ScrapeStatusFilter = '' | 'scraped' | 'unscraped' | 'failed' | 'locked';
+export type MatchSource = 'filename' | 'nfo' | 'rule' | 'llm' | 'tmdb' | 'manual';
 
 export interface MediaQueryParams {
   library_id?: string;
   item_type?: '' | 'Movie' | 'Series';
+  scrape_status?: ScrapeStatusFilter;
   q?: string;
   multi_source_only?: boolean;
   sort?: MediaSortField;
@@ -378,7 +382,10 @@ export interface MediaSummaryItem {
   year: number | null;
   tmdb_id: number | null;
   match_key: string | null;
-  match_source: string | null;
+  match_source: MatchSource | null;
+  metadata_locked: boolean;
+  scrape_status: ScrapeStatus;
+  scrape_error: string | null;
   runtime_ticks: number | null;
   runtime_source: string | null;
   source_count: number;
@@ -464,7 +471,10 @@ export interface MediaDetailItem {
   year: number | null;
   tmdb_id: number | null;
   match_key: string | null;
-  match_source: string | null;
+  match_source: MatchSource | null;
+  metadata_locked: boolean;
+  scrape_status: ScrapeStatus;
+  scrape_error: string | null;
   overview: string | null;
   genres: string[];
   official_rating: string | null;
@@ -478,6 +488,67 @@ export interface MediaDetailItem {
   media_files: MediaFileItem[];
   play_states: MediaPlayStateItem[];
   seasons: MediaSeasonItem[];
+}
+
+export interface MediaPatchRequest {
+  metadata_locked: boolean;
+}
+
+export interface MediaScrapeRequest {
+  force?: boolean;
+}
+
+export interface TmdbOverrideRequest {
+  tmdb_id: number;
+  lock_metadata: boolean;
+}
+
+export interface MediaScrapeResponse {
+  item: MediaDetailItem;
+  merged: boolean;
+  winner_item_id: string;
+  merged_from_item_id: string | null;
+}
+
+export interface TmdbCandidateItem {
+  tmdb_id: number;
+  media_type: 'movie' | 'tv';
+  title: string;
+  original_title: string | null;
+  year: number | null;
+  overview: string | null;
+  vote_average: number | null;
+  poster_proxy_url: string | null;
+}
+
+export interface TmdbSearchResponse {
+  results: TmdbCandidateItem[];
+}
+
+// Scrape Tasks
+export type ScrapeTaskStatus = 'pending' | 'running' | 'succeeded' | 'failed';
+
+export interface ScrapeTaskItem {
+  id: string;
+  library_id: string;
+  library_name: string | null;
+  status: ScrapeTaskStatus;
+  total_items: number;
+  processed_items: number;
+  succeeded_items: number;
+  failed_items: number;
+  skipped_locked_items: number;
+  error_message: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface ScrapeTaskListResponse {
+  items: ScrapeTaskItem[];
+}
+
+export interface LibraryScrapeRequest {
+  force?: boolean;
 }
 
 // Users & Sessions
@@ -532,12 +603,26 @@ export interface SessionListResponse {
 }
 
 // Settings
-export interface SettingsItem {
+export type TmdbAuthMode = 'bearer' | 'api_key';
+
+export interface SettingsResponse {
   server_id: string;
   server_name: string;
   enable_public_users: boolean;
   mock_stream_url: string;
   redirect_cache_ttl: number;
+  tmdb_enabled: boolean;
+  tmdb_auth_mode: TmdbAuthMode;
+  tmdb_has_credential: boolean;
+  tmdb_credential_mask: string;
+  tmdb_language: string;
+  tmdb_fallback_en: boolean;
+  auto_scrape_on_scan: boolean;
+  llm_enabled: boolean;
+  llm_base_url: string;
+  llm_has_api_key: boolean;
+  llm_api_key_mask: string;
+  llm_model: string;
   version: string;
   db_backend: string;
   database_location: string;
@@ -545,9 +630,39 @@ export interface SettingsItem {
   cache_dir: string;
 }
 
+export type SettingsItem = SettingsResponse;
+
 export interface SettingsUpdateRequest {
   server_name: string;
   enable_public_users: boolean;
   mock_stream_url: string;
   redirect_cache_ttl: number;
+  tmdb_enabled: boolean;
+  tmdb_auth_mode: TmdbAuthMode;
+  tmdb_credential?: string | null;
+  tmdb_language: string;
+  tmdb_fallback_en: boolean;
+  auto_scrape_on_scan: boolean;
+  llm_enabled: boolean;
+  llm_base_url: string;
+  llm_api_key?: string | null;
+  llm_model: string;
+}
+
+export interface TmdbTestRequest {
+  auth_mode: TmdbAuthMode;
+  credential?: string | null;
+  language: string;
+}
+
+export interface LlmTestRequest {
+  base_url: string;
+  api_key?: string | null;
+  model: string;
+}
+
+export interface ConnectionTestResponse {
+  ok: boolean;
+  latency_ms: number;
+  message: string;
 }

@@ -1,7 +1,18 @@
 import { useEffect, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
-import { ChevronDown, ChevronRight, Lock, Star, Subtitles } from 'lucide-react';
-import { apiRequest } from '../../lib/api-client';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  AlertCircle,
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  Lock,
+  RefreshCw,
+  Search,
+  Star,
+  Subtitles,
+  Unlock,
+} from 'lucide-react';
+import { ApiError, api, getErrorMessage } from '../../lib/api-client';
 import {
   formatDateTime,
   formatEpisodeCode,
@@ -9,29 +20,43 @@ import {
   ticksToPercent,
   ticksToTimestamp,
 } from '../../lib/format';
-import type { MediaDetailItem, MediaFileItem } from '../../types/admin';
+import type { MediaFileItem } from '../../types/admin';
 import { cn } from '../../lib/cn';
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
+import { ConfirmDialog } from '../../components/ui/ConfirmDialog';
 import { CopyButton } from '../../components/ui/CopyButton';
 import { Drawer } from '../../components/ui/Drawer';
 import { QueryErrorState } from '../../components/ui/QueryErrorState';
 import { Skeleton } from '../../components/ui/Skeleton';
+import { useToast } from '../../components/ui/Toast';
 import { MediaPoster } from './MediaPoster';
 import { MediaSourceCard } from './MediaSourceCard';
+import { TmdbOverrideModal } from './TmdbOverrideModal';
+import { getMatchSourceMeta } from './matchSource';
 
 interface MediaDetailDrawerProps {
   itemId: string | null;
   onClose: () => void;
+  onItemChanged?: (winnerItemId: string) => void;
 }
 
-export function MediaDetailDrawer({ itemId, onClose }: MediaDetailDrawerProps) {
+export function MediaDetailDrawer({
+  itemId,
+  onClose,
+  onItemChanged,
+}: MediaDetailDrawerProps) {
+  const queryClient = useQueryClient();
+  const toast = useToast();
+
   const [selectedSeasonNum, setSelectedSeasonNum] = useState<number | null>(null);
   const [expandedEpisodeId, setExpandedEpisodeId] = useState<string | null>(null);
+  const [overrideModalOpen, setOverrideModalOpen] = useState(false);
+  const [forceScrapeConfirmOpen, setForceScrapeConfirmOpen] = useState(false);
 
   const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['media-detail', itemId],
-    queryFn: () => apiRequest<MediaDetailItem>(`/api/admin/media/${itemId}`),
+    queryFn: () => api.media.detail(itemId!),
     enabled: Boolean(itemId),
   });
 
@@ -43,6 +68,68 @@ export function MediaDetailDrawer({ itemId, onClose }: MediaDetailDrawerProps) {
       setSelectedSeasonNum(null);
     }
   }, [data?.id, data?.seasons]);
+
+  useEffect(() => {
+    if (!itemId) {
+      setOverrideModalOpen(false);
+      setForceScrapeConfirmOpen(false);
+    }
+  }, [itemId]);
+
+  const lockMutation = useMutation({
+    mutationFn: ({ id, locked }: { id: string; locked: boolean }) =>
+      api.media.patch(id, { metadata_locked: locked }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(['media-detail', updated.id], updated);
+      void queryClient.invalidateQueries({ queryKey: ['media'] });
+      toast.success(updated.metadata_locked ? '已锁定元数据' : '已解除元数据锁定');
+    },
+    onError: (err) => {
+      toast.error('更新锁定状态失败', getErrorMessage(err));
+    },
+  });
+
+  const scrapeMutation = useMutation({
+    mutationFn: ({ id, force }: { id: string; force: boolean }) =>
+      api.media.scrape(id, { force }),
+    onSuccess: (res) => {
+      setForceScrapeConfirmOpen(false);
+      queryClient.setQueryData(['media-detail', res.winner_item_id], res.item);
+      if (res.merged && res.merged_from_item_id) {
+        queryClient.removeQueries({
+          queryKey: ['media-detail', res.merged_from_item_id],
+          exact: true,
+        });
+      }
+      void queryClient.invalidateQueries({ queryKey: ['media'] });
+      void queryClient.invalidateQueries({ queryKey: ['libraries'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      onItemChanged?.(res.winner_item_id);
+
+      if (res.merged) {
+        toast.success(
+          `已与库内已有「${res.item.title}」自动合并，物理源与全部播放进度均已保留`,
+        );
+      } else if (res.item.scrape_status === 'failed' || Boolean(res.item.scrape_error)) {
+        toast.warning(
+          '自动刮削未命中',
+          res.item.scrape_error ?? '请尝试手动指定 TMDB ID',
+        );
+      } else {
+        toast.success(
+          `已更新元数据：${res.item.title}${res.item.tmdb_id ? ` (TMDB #${res.item.tmdb_id})` : ''}`,
+        );
+      }
+    },
+    onError: (err, vars) => {
+      if (err instanceof ApiError && err.status === 409 && !vars.force) {
+        setForceScrapeConfirmOpen(true);
+        return;
+      }
+      setForceScrapeConfirmOpen(false);
+      toast.error('重新自动刮削失败', getErrorMessage(err));
+    },
+  });
 
   const activeSeason = data?.seasons.find((s) => s.season_number === selectedSeasonNum) ?? data?.seasons[0];
   const allTopSubtitles = (data?.media_files ?? []).flatMap((f) => f.subtitles);
@@ -353,37 +440,167 @@ export function MediaDetailDrawer({ itemId, onClose }: MediaDetailDrawerProps) {
             )}
           </section>
 
-          {/* Section 4: TMDB Metadata (Phase 3 read-only placeholder) */}
-          <section className="rounded-lg border border-dashed border-border-default bg-surface-subtle/50 p-3.5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="space-y-0.5">
-                <div className="flex items-center gap-2 text-[13px] font-medium text-ink-secondary">
-                  <span>TMDB 元数据与纠偏</span>
-                  <Badge variant="mono">Phase 3 开放</Badge>
-                </div>
-                <p className="text-[12px] text-ink-muted">
-                  当前 TMDB ID：
-                  <span className="ml-1 font-mono text-ink-secondary">
-                    {data.tmdb_id ?? '未刮削'}
-                  </span>
-                  {data.match_source && (
-                    <span className="ml-2">· 来源：{data.match_source}</span>
-                  )}
-                </p>
+          {/* Section 4: TMDB Metadata & Override (Movie / Series top-level only) */}
+          {(data.item_type === 'Movie' || data.item_type === 'Series') && (
+            <section className="space-y-3.5 rounded-lg border border-border-default bg-surface-subtle/60 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-[13.5px] font-semibold text-ink-primary">
+                  TMDB 元数据与纠偏
+                </h4>
+                {data.metadata_locked ? (
+                  <Badge variant="accent">
+                    <Lock className="h-3 w-3" strokeWidth={1.75} />
+                    已锁定
+                  </Badge>
+                ) : (
+                  <Badge variant="neutral">未锁定</Badge>
+                )}
               </div>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled
-                title="Phase 3 三层漏斗刮削器上线后开放手动纠偏与目录级缓存覆盖"
-                icon={<Lock className="h-3.5 w-3.5" strokeWidth={1.75} />}
-              >
-                手动指定 TMDB ID
-              </Button>
-            </div>
-          </section>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div className="space-y-1">
+                  <div className="text-[11px] font-medium text-ink-muted">TMDB ID</div>
+                  {data.tmdb_id !== null ? (
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-mono text-[13px] font-medium text-ink-primary tabular-nums">
+                        #{data.tmdb_id}
+                      </span>
+                      <CopyButton
+                        value={String(data.tmdb_id)}
+                        size="xs"
+                        ariaLabel="复制 TMDB ID"
+                      />
+                      <a
+                        href={`https://www.themoviedb.org/${data.item_type === 'Series' ? 'tv' : 'movie'}/${data.tmdb_id}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="在 TMDB 网站查看"
+                        aria-label="在 TMDB 网站查看"
+                        className="inline-flex h-6 w-6 items-center justify-center rounded border border-border-default bg-surface text-ink-muted transition-colors hover:border-border-strong hover:text-ink-primary"
+                      >
+                        <ExternalLink className="h-3 w-3" strokeWidth={1.75} />
+                      </a>
+                    </div>
+                  ) : (
+                    <div className="text-[12.5px] text-ink-muted">未刮削</div>
+                  )}
+                </div>
+
+                <div className="space-y-1">
+                  <div className="text-[11px] font-medium text-ink-muted">匹配来源</div>
+                  <div>
+                    {(() => {
+                      const meta = getMatchSourceMeta(data.match_source);
+                      return meta ? (
+                        <Badge variant={meta.variant}>{meta.label}</Badge>
+                      ) : (
+                        <span className="text-[12.5px] text-ink-muted">—</span>
+                      );
+                    })()}
+                  </div>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="text-[11px] font-medium text-ink-muted">刮削状态</div>
+                  <div>
+                    {data.scrape_status === 'scraped' ? (
+                      <Badge variant="ok" dot>
+                        已刮削
+                      </Badge>
+                    ) : data.scrape_status === 'failed' ? (
+                      <Badge variant="danger" dot>
+                        刮削失败
+                      </Badge>
+                    ) : (
+                      <Badge variant="neutral">未刮削</Badge>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {Boolean(data.scrape_error) && (
+                <div className="flex items-start gap-2 rounded-md border border-status-danger-border bg-status-danger-bg px-3 py-2 text-[12px] text-status-danger-text">
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                  <span className="min-w-0 break-words leading-snug">{data.scrape_error}</span>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border-subtle pt-3">
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  loading={lockMutation.isPending}
+                  icon={
+                    data.metadata_locked ? (
+                      <Unlock className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    ) : (
+                      <Lock className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    )
+                  }
+                  onClick={() =>
+                    lockMutation.mutate({
+                      id: data.id,
+                      locked: !data.metadata_locked,
+                    })
+                  }
+                >
+                  {data.metadata_locked ? '解除锁定' : '锁定元数据'}
+                </Button>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    loading={scrapeMutation.isPending}
+                    icon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />}
+                    onClick={() => {
+                      if (data.metadata_locked) {
+                        setForceScrapeConfirmOpen(true);
+                      } else {
+                        scrapeMutation.mutate({ id: data.id, force: false });
+                      }
+                    }}
+                  >
+                    重新自动刮削
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon={<Search className="h-3.5 w-3.5" strokeWidth={1.75} />}
+                    onClick={() => setOverrideModalOpen(true)}
+                  >
+                    手动指定 / 搜索 TMDB
+                  </Button>
+                </div>
+              </div>
+            </section>
+          )}
         </div>
       )}
+
+      <ConfirmDialog
+        open={forceScrapeConfirmOpen}
+        onClose={() => setForceScrapeConfirmOpen(false)}
+        onConfirm={() => {
+          if (data) {
+            scrapeMutation.mutate({ id: data.id, force: true });
+          }
+        }}
+        loading={scrapeMutation.isPending}
+        variant="primary"
+        confirmLabel="解除锁定并重刮"
+        title="确认重新自动刮削？"
+        description="当前条目元数据已锁定，继续操作将解除锁定并重新自动刮削，是否继续？"
+      />
+
+      <TmdbOverrideModal
+        open={overrideModalOpen}
+        item={data ?? null}
+        onClose={() => setOverrideModalOpen(false)}
+        onApplied={(winnerItemId) => {
+          onItemChanged?.(winnerItemId);
+        }}
+      />
     </Drawer>
   );
 }

@@ -24,6 +24,7 @@ dependencies = [
     "python-multipart>=0.0.18",
     "pillow>=11.0",
     "segno>=1.6",
+    "defusedxml>=0.7.1",
 ]
 
 [dependency-groups]

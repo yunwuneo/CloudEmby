@@ -1,4 +1,5 @@
 import type {
+  ConnectionTestResponse,
   Drive115AuthStartRequest,
   Drive115AuthStartResponse,
   Drive115AuthStatusResponse,
@@ -16,7 +17,15 @@ import type {
   LibraryItem,
   LibraryListResponse,
   LibraryScanResponse,
+  LibraryScrapeRequest,
   LibraryUpdateRequest,
+  LlmTestRequest,
+  MediaDetailItem,
+  MediaListResponse,
+  MediaPatchRequest,
+  MediaQueryParams,
+  MediaScrapeRequest,
+  MediaScrapeResponse,
   MountCreateRequest,
   MountItem,
   MountUpdateRequest,
@@ -24,6 +33,14 @@ import type {
   ScanTaskItem,
   ScanTaskListResponse,
   ScanTriggerRequest,
+  ScrapeTaskItem,
+  ScrapeTaskListResponse,
+  SettingsResponse,
+  SettingsUpdateRequest,
+  TmdbCandidateItem,
+  TmdbOverrideRequest,
+  TmdbSearchResponse,
+  TmdbTestRequest,
 } from '../types/admin';
 
 export const ADMIN_TOKEN_KEY = 'cloudemby_admin_token';
@@ -171,6 +188,33 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
   return (await response.json()) as T;
 }
 
+export async function fetchAdminBlob(url: string, signal?: AbortSignal): Promise<Blob> {
+  if (!url.startsWith('/api/admin/')) {
+    throw new ApiError(400, '非法代理资源地址');
+  }
+  const headers = new Headers();
+  const token = getAdminToken();
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(url, { headers, signal });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    throw new ApiError(0, '无法连接服务端，请检查网络或服务状态');
+  }
+
+  if (!response.ok) {
+    throw new ApiError(response.status, `加载资源失败 (HTTP ${response.status})`);
+  }
+
+  return response.blob();
+}
+
 export function buildQuery(params: Record<string, string | number | boolean | undefined | null>): string {
   const sp = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -263,7 +307,67 @@ export const api = {
         method: 'POST',
         ...(payload ? { body: payload } : {}),
       }),
+    triggerScrape: (libraryId: string, payload?: LibraryScrapeRequest) =>
+      apiRequest<ScrapeTaskItem>(`/api/admin/libraries/${libraryId}/scrape`, {
+        method: 'POST',
+        ...(payload ? { body: payload } : {}),
+      }),
     listScanTasks: (limit = 30) =>
       apiRequest<ScanTaskListResponse>(`/api/admin/scan-tasks${buildQuery({ limit })}`),
+  },
+  scrapeTasks: {
+    list: (params?: { active_only?: boolean; limit?: number }) =>
+      apiRequest<ScrapeTaskListResponse>(
+        `/api/admin/scrape-tasks${buildQuery(params ?? {})}`,
+      ),
+    get: (taskId: string) =>
+      apiRequest<ScrapeTaskItem>(`/api/admin/scrape-tasks/${taskId}`),
+  },
+  media: {
+    list: (params?: MediaQueryParams) =>
+      apiRequest<MediaListResponse>(
+        `/api/admin/media${buildQuery((params ?? {}) as Record<string, string | number | boolean | undefined | null>)}`,
+      ),
+    detail: (itemId: string) =>
+      apiRequest<MediaDetailItem>(`/api/admin/media/${itemId}`),
+    patch: (itemId: string, payload: MediaPatchRequest) =>
+      apiRequest<MediaDetailItem>(`/api/admin/media/${itemId}`, {
+        method: 'PATCH',
+        body: payload,
+      }),
+    scrape: (itemId: string, payload?: MediaScrapeRequest) =>
+      apiRequest<MediaScrapeResponse>(`/api/admin/media/${itemId}/scrape`, {
+        method: 'POST',
+        ...(payload ? { body: payload } : {}),
+      }),
+    overrideTmdb: (itemId: string, payload: TmdbOverrideRequest) =>
+      apiRequest<MediaScrapeResponse>(`/api/admin/media/${itemId}/tmdb-override`, {
+        method: 'POST',
+        body: payload,
+      }),
+  },
+  tmdb: {
+    search: (params: { q: string; media_type: 'movie' | 'tv'; year?: number }) =>
+      apiRequest<TmdbSearchResponse>(`/api/admin/tmdb/search${buildQuery(params)}`),
+    getItem: (mediaType: 'movie' | 'tv', tmdbId: number) =>
+      apiRequest<TmdbCandidateItem>(`/api/admin/tmdb/item/${mediaType}/${tmdbId}`),
+  },
+  settings: {
+    get: () => apiRequest<SettingsResponse>('/api/admin/settings'),
+    update: (payload: SettingsUpdateRequest) =>
+      apiRequest<SettingsResponse>('/api/admin/settings', {
+        method: 'PUT',
+        body: payload,
+      }),
+    testTmdb: (payload: TmdbTestRequest) =>
+      apiRequest<ConnectionTestResponse>('/api/admin/settings/test-tmdb', {
+        method: 'POST',
+        body: payload,
+      }),
+    testLlm: (payload: LlmTestRequest) =>
+      apiRequest<ConnectionTestResponse>('/api/admin/settings/test-llm', {
+        method: 'POST',
+        body: payload,
+      }),
   },
 };

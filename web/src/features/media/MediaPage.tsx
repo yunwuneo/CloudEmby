@@ -1,17 +1,16 @@
 import { useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { ChevronLeft, ChevronRight, Film, Subtitles } from 'lucide-react';
-import { apiRequest, buildQuery } from '../../lib/api-client';
+import { ChevronLeft, ChevronRight, Film, Lock, Subtitles } from 'lucide-react';
+import { api } from '../../lib/api-client';
 import {
   formatDateTime,
   formatResolutionBadge,
   truncateMiddleId,
 } from '../../lib/format';
 import type {
-  LibraryListResponse,
-  MediaListResponse,
   MediaSortField,
+  ScrapeStatusFilter,
 } from '../../types/admin';
 import { PageHeader } from '../../components/layout/PageHeader';
 import { Badge } from '../../components/ui/Badge';
@@ -32,8 +31,16 @@ import {
 import { MediaFilters } from './MediaFilters';
 import { MediaPoster } from './MediaPoster';
 import { MediaDetailDrawer } from './MediaDetailDrawer';
+import { getMatchSourceMeta } from './matchSource';
 
 const VALID_SORTS: readonly MediaSortField[] = ['date_added', 'title', 'year', 'source_count'];
+const VALID_SCRAPE_STATUSES: readonly ScrapeStatusFilter[] = [
+  '',
+  'scraped',
+  'unscraped',
+  'failed',
+  'locked',
+];
 
 export function MediaPage() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -42,6 +49,12 @@ export function MediaPage() {
   const rawItemType = searchParams.get('item_type') ?? '';
   const itemType: '' | 'Movie' | 'Series' =
     rawItemType === 'Movie' || rawItemType === 'Series' ? rawItemType : '';
+  const rawScrapeStatus = searchParams.get('scrape_status') ?? '';
+  const scrapeStatus: ScrapeStatusFilter = VALID_SCRAPE_STATUSES.includes(
+    rawScrapeStatus as ScrapeStatusFilter,
+  )
+    ? (rawScrapeStatus as ScrapeStatusFilter)
+    : '';
   const q = searchParams.get('q') ?? '';
   const multiSourceOnly = searchParams.get('multi_source_only') === 'true';
   const rawSort = searchParams.get('sort') ?? '';
@@ -88,13 +101,14 @@ export function MediaPage() {
 
   const { data: librariesData } = useQuery({
     queryKey: ['libraries'],
-    queryFn: () => apiRequest<LibraryListResponse>('/api/admin/libraries'),
+    queryFn: () => api.libraries.list(),
     staleTime: 30_000,
   });
 
   const queryParams = {
     library_id: libraryId || undefined,
     item_type: itemType || undefined,
+    scrape_status: scrapeStatus || undefined,
     q: q || undefined,
     multi_source_only: multiSourceOnly ? true : undefined,
     sort,
@@ -104,14 +118,16 @@ export function MediaPage() {
 
   const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['media', queryParams],
-    queryFn: () =>
-      apiRequest<MediaListResponse>(`/api/admin/media${buildQuery(queryParams)}`),
+    queryFn: () => api.media.list(queryParams),
   });
 
   const items = data?.items ?? [];
   const total = data?.total ?? 0;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
   const libraries = librariesData?.items ?? [];
+  const hasActiveFilters = Boolean(
+    q || libraryId || itemType || scrapeStatus || multiSourceOnly,
+  );
 
   return (
     <div className="space-y-5">
@@ -124,11 +140,13 @@ export function MediaPage() {
         libraries={libraries}
         libraryId={libraryId}
         itemType={itemType}
+        scrapeStatus={scrapeStatus}
         searchInput={searchInput}
         multiSourceOnly={multiSourceOnly}
         sort={sort}
         onLibraryChange={(val) => updateParams({ library_id: val || null })}
         onItemTypeChange={(val) => updateParams({ item_type: val || null })}
+        onScrapeStatusChange={(val) => updateParams({ scrape_status: val || null })}
         onSearchChange={setSearchInput}
         onMultiSourceChange={(val) =>
           updateParams({ multi_source_only: val ? 'true' : null })
@@ -162,14 +180,14 @@ export function MediaPage() {
       ) : items.length === 0 ? (
         <EmptyState
           icon={<Film className="h-6 w-6" strokeWidth={1.6} />}
-          title={q || libraryId || itemType || multiSourceOnly ? '未找到符合条件的媒体条目' : '片库暂无数据'}
+          title={hasActiveFilters ? '未找到符合条件的媒体条目' : '片库暂无数据'}
           description={
-            q || libraryId || itemType || multiSourceOnly
+            hasActiveFilters
               ? '请尝试放宽筛选条件或清空搜索关键词。'
               : '前往「媒体库与挂载」触发目录扫描后，逻辑条目将在此呈现。'
           }
           action={
-            q || libraryId || itemType || multiSourceOnly ? (
+            hasActiveFilters ? (
               <Button
                 variant="secondary"
                 size="sm"
@@ -228,11 +246,56 @@ export function MediaPage() {
                               </span>
                             )}
                           </div>
-                          <div
-                            title={item.id}
-                            className="mt-0.5 font-mono text-[11px] text-ink-muted"
-                          >
-                            {truncateMiddleId(item.id, 8, 4)}
+                          <div className="mt-0.5 flex flex-wrap items-center gap-2">
+                            <span
+                              title={item.id}
+                              className="font-mono text-[11px] text-ink-muted"
+                            >
+                              {truncateMiddleId(item.id, 8, 4)}
+                            </span>
+                            {item.scrape_status === 'failed' ? (
+                              <Badge
+                                variant="danger"
+                                dot
+                                title={
+                                  item.scrape_error ||
+                                  '点击打开详情抽屉查看失败原因或手动指定 TMDB ID'
+                                }
+                              >
+                                刮削失败
+                              </Badge>
+                            ) : item.tmdb_id !== null && item.metadata_locked ? (
+                              <Badge
+                                variant="accent"
+                                title={`元数据已锁定（来源：${getMatchSourceMeta(item.match_source)?.label ?? '未知'}），后续扫盘不会覆盖`}
+                              >
+                                <Lock className="h-3 w-3" strokeWidth={1.75} />
+                                TMDB #{item.tmdb_id}
+                              </Badge>
+                            ) : item.tmdb_id !== null ? (
+                              <Badge
+                                variant="mono"
+                                title={`匹配来源：${getMatchSourceMeta(item.match_source)?.label ?? 'TMDB'}`}
+                              >
+                                TMDB #{item.tmdb_id}
+                              </Badge>
+                            ) : (
+                              <span
+                                title="尚未匹配 TMDB 元数据"
+                                className="text-[11px] text-ink-muted"
+                              >
+                                未刮削
+                              </span>
+                            )}
+                            {item.metadata_locked && item.tmdb_id === null && (
+                              <Badge
+                                variant="accent"
+                                title="元数据已锁定，后续扫盘与批量刮削不会覆盖"
+                              >
+                                <Lock className="h-3 w-3" strokeWidth={1.75} />
+                                已锁定
+                              </Badge>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -350,6 +413,7 @@ export function MediaPage() {
       <MediaDetailDrawer
         itemId={selectedItemId}
         onClose={() => setSelectedItemId(null)}
+        onItemChanged={(winnerItemId) => setSelectedItemId(winnerItemId)}
       />
     </div>
   );

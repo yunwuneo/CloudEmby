@@ -8,10 +8,12 @@ import logging
 import re
 import time
 from collections import defaultdict
+from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any, Literal, cast
+from urllib.parse import quote
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Path, Query, Request, Response, status
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
@@ -54,11 +56,16 @@ from cloudemby.admin.schemas import (
     LibraryItem,
     LibraryListResponse,
     LibraryScanResponse,
+    LibraryScrapeRequest,
     LibraryUpdateRequest,
+    LlmTestRequest,
     MediaDetailResponse,
     MediaFileDetail,
     MediaListItem,
     MediaListResponse,
+    MediaPatchRequest,
+    MediaScrapeRequest,
+    MediaScrapeResponse,
     MediaSubtitleItem,
     MountCreateRequest,
     MountItem,
@@ -69,11 +76,18 @@ from cloudemby.admin.schemas import (
     ScanTaskItem,
     ScanTaskListResponse,
     ScanTriggerRequest,
+    ScraperTestResponse,
+    ScrapeTaskItem,
+    ScrapeTaskListResponse,
     SeasonDetail,
     SessionItem,
     SessionListResponse,
     SettingsResponse,
     SettingsUpdateRequest,
+    TmdbCandidateItem,
+    TmdbOverrideRequest,
+    TmdbSearchResponse,
+    TmdbTestRequest,
     UserCreateRequest,
     UserItem,
     UserListResponse,
@@ -97,6 +111,7 @@ from cloudemby.db.models.library import Library, LibraryMount
 from cloudemby.db.models.media import MediaFile, MediaItem, MediaSubtitle
 from cloudemby.db.models.play_state import UserPlayState
 from cloudemby.db.models.scan import ScanTask
+from cloudemby.db.models.scrape import ScrapeTask
 from cloudemby.db.models.system import SystemSetting
 from cloudemby.db.models.user import User, UserToken
 from cloudemby.providers.baidu import (
@@ -123,6 +138,22 @@ from cloudemby.providers.mock import MockDriveProvider
 from cloudemby.providers.openlist import OpenListDriveProvider
 from cloudemby.scanner.scheduler import compute_next_scheduled_scan_at
 from cloudemby.scanner.service import ScannerService
+from cloudemby.scraper.config import (
+    SCRAPER_SECRETS_KEY,
+    load_scraper_config,
+    load_scraper_config_from_map,
+    normalize_url_origin,
+    upsert_system_settings,
+)
+from cloudemby.scraper.llm import OpenAICompatibleLlmClient, validate_llm_base_url
+from cloudemby.scraper.service import (
+    ScraperConfigError,
+    ScraperConflictError,
+    ScraperNotFoundError,
+    ScraperService,
+    compute_scrape_status,
+)
+from cloudemby.scraper.tmdb import TmdbError
 from cloudemby.services.assets import AssetProxyService
 from cloudemby.services.auth import AuthError, AuthService
 from cloudemby.services.playback import PlaybackService
@@ -2125,6 +2156,96 @@ async def get_scan_task(
     return _serialize_scan_task(task, mount_meta=mount_meta)
 
 
+# ── 4b. Library Batch Scrape & Scrape Tasks ───────────────────────────────────
+
+
+def _serialize_scrape_task(
+    task: ScrapeTask,
+    *,
+    library_name: str | None = None,
+) -> ScrapeTaskItem:
+    return ScrapeTaskItem(
+        id=task.id,
+        library_id=task.library_id,
+        library_name=library_name,
+        status=task.status,
+        total_items=int(task.total_items or 0),
+        processed_items=int(task.processed_items or 0),
+        succeeded_items=int(task.succeeded_items or 0),
+        failed_items=int(task.failed_items or 0),
+        skipped_locked_items=int(task.skipped_locked_items or 0),
+        error_message=task.error_message,
+        started_at=_fmt_dt(task.started_at),
+        finished_at=_fmt_dt(task.finished_at),
+    )
+
+
+@admin_router.post(
+    "/libraries/{library_id}/scrape",
+    response_model=ScrapeTaskItem,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def scrape_library_endpoint(
+    library_id: str,
+    request: Request,
+    payload: LibraryScrapeRequest | None = Body(default=None),
+    _admin: AdminAuthContext = Depends(require_admin),
+) -> ScrapeTaskItem:
+    scraper: ScraperService = request.app.state.scraper_service
+    force = payload.force if payload is not None else False
+    try:
+        task, lib_name = await scraper.start_library_scrape(library_id, force=force)
+    except ScraperConfigError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ScraperNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ScraperConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return _serialize_scrape_task(task, library_name=lib_name)
+
+
+@admin_router.get("/scrape-tasks", response_model=ScrapeTaskListResponse)
+async def list_scrape_tasks(
+    active_only: bool = Query(default=False),
+    limit: int = Query(default=20, ge=1, le=100),
+    _admin: AdminAuthContext = Depends(require_admin),
+    session: AsyncSession = Depends(get_admin_db),
+) -> ScrapeTaskListResponse:
+    stmt = select(ScrapeTask)
+    if active_only:
+        stmt = stmt.where(ScrapeTask.status.in_(("pending", "running")))
+    stmt = stmt.order_by(ScrapeTask.created_at.desc(), ScrapeTask.id.desc()).limit(limit)
+    tasks = (await session.scalars(stmt)).all()
+
+    lib_ids = {t.library_id for t in tasks}
+    lib_names: dict[str, str] = {}
+    if lib_ids:
+        lib_rows = (
+            await session.scalars(select(Library).where(Library.id.in_(lib_ids)))
+        ).all()
+        lib_names = {lib.id: lib.name for lib in lib_rows}
+
+    return ScrapeTaskListResponse(
+        items=[
+            _serialize_scrape_task(t, library_name=lib_names.get(t.library_id))
+            for t in tasks
+        ]
+    )
+
+
+@admin_router.get("/scrape-tasks/{task_id}", response_model=ScrapeTaskItem)
+async def get_scrape_task(
+    task_id: str,
+    _admin: AdminAuthContext = Depends(require_admin),
+    session: AsyncSession = Depends(get_admin_db),
+) -> ScrapeTaskItem:
+    task = await session.get(ScrapeTask, task_id)
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="刮削任务不存在")
+    lib = await session.get(Library, task.library_id)
+    return _serialize_scrape_task(task, library_name=lib.name if lib else None)
+
+
 # ── 5. Media Explorer ─────────────────────────────────────────────────────────
 
 
@@ -2169,6 +2290,7 @@ def _serialize_media_file(
 async def list_media(
     library_id: str | None = Query(default=None),
     item_type: str | None = Query(default=None),
+    scrape_status: str | None = Query(default=None),
     q: str | None = Query(default=None),
     multi_source_only: bool = Query(default=False),
     sort: str = Query(default="date_added"),
@@ -2184,6 +2306,23 @@ async def list_media(
         stmt = stmt.where(MediaItem.item_type == item_type)
     else:
         stmt = stmt.where(MediaItem.item_type.in_(("Movie", "Series")))
+    if scrape_status:
+        st_clean = scrape_status.strip().lower()
+        if st_clean == "scraped":
+            stmt = stmt.where(MediaItem.tmdb_id.is_not(None))
+        elif st_clean == "failed":
+            stmt = stmt.where(
+                MediaItem.tmdb_id.is_(None),
+                MediaItem.scrape_error.is_not(None),
+                MediaItem.scrape_error != "",
+            )
+        elif st_clean == "unscraped":
+            stmt = stmt.where(
+                MediaItem.tmdb_id.is_(None),
+                MediaItem.scrape_error.is_(None) | (MediaItem.scrape_error == ""),
+            )
+        elif st_clean == "locked":
+            stmt = stmt.where(MediaItem.metadata_locked.is_(True))
     if q and q.strip():
         q_clean = q.strip()
         escaped = escape_like_pattern(q_clean)
@@ -2270,6 +2409,9 @@ async def list_media(
                 tmdb_id=item.tmdb_id,
                 match_key=item.match_key,
                 match_source=item.match_source,
+                metadata_locked=bool(item.metadata_locked),
+                scrape_status=compute_scrape_status(item),
+                scrape_error=item.scrape_error,
                 runtime_ticks=item.runtime_ticks,
                 runtime_source=item.runtime_source,
                 source_count=source_count,
@@ -2298,11 +2440,9 @@ async def list_media(
     return MediaListResponse(items=paged, total=total, page=page, page_size=page_size)
 
 
-@admin_router.get("/media/{item_id}", response_model=MediaDetailResponse)
-async def get_media_detail(
+async def _build_media_detail_response(
+    session: AsyncSession,
     item_id: str,
-    _admin: AdminAuthContext = Depends(require_admin),
-    session: AsyncSession = Depends(get_admin_db),
 ) -> MediaDetailResponse:
     item = await session.scalar(
         select(MediaItem)
@@ -2401,6 +2541,9 @@ async def get_media_detail(
         tmdb_id=item.tmdb_id,
         match_key=item.match_key,
         match_source=item.match_source,
+        metadata_locked=bool(item.metadata_locked),
+        scrape_status=compute_scrape_status(item),
+        scrape_error=item.scrape_error,
         overview=item.overview,
         genres=_parse_genres(item.genres_json),
         official_rating=item.official_rating,
@@ -2414,6 +2557,249 @@ async def get_media_detail(
         media_files=[_serialize_media_file(mf, drive_map) for mf in sorted_files],
         play_states=play_states,
         seasons=seasons_detail,
+    )
+
+
+@admin_router.get("/media/{item_id}", response_model=MediaDetailResponse)
+async def get_media_detail(
+    item_id: str,
+    _admin: AdminAuthContext = Depends(require_admin),
+    session: AsyncSession = Depends(get_admin_db),
+) -> MediaDetailResponse:
+    return await _build_media_detail_response(session, item_id)
+
+
+@admin_router.patch("/media/{item_id}", response_model=MediaDetailResponse)
+async def patch_media_item(
+    item_id: str,
+    payload: MediaPatchRequest,
+    _admin: AdminAuthContext = Depends(require_admin),
+    session: AsyncSession = Depends(get_admin_db),
+) -> MediaDetailResponse:
+    item = await session.get(MediaItem, item_id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="媒体项不存在")
+    if item.item_type not in {"Movie", "Series"}:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="仅支持锁定/解锁顶层电影或剧集条目",
+        )
+    item.metadata_locked = payload.metadata_locked
+    await session.commit()
+    return await _build_media_detail_response(session, item_id)
+
+
+@admin_router.post("/media/{item_id}/scrape", response_model=MediaScrapeResponse)
+async def scrape_media_item_endpoint(
+    item_id: str,
+    request: Request,
+    payload: MediaScrapeRequest | None = Body(default=None),
+    _admin: AdminAuthContext = Depends(require_admin),
+) -> MediaScrapeResponse:
+    scraper: ScraperService = request.app.state.scraper_service
+    force = payload.force if payload is not None else False
+    try:
+        outcome = await scraper.scrape_item(item_id, force=force, use_dir_cache=False)
+    except ScraperConfigError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ScraperNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ScraperConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except TmdbError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    async with request.app.state.session_factory() as session:
+        detail = await _build_media_detail_response(session, outcome.winner_item_id)
+    return MediaScrapeResponse(
+        item=detail,
+        merged=outcome.merged,
+        winner_item_id=outcome.winner_item_id,
+        merged_from_item_id=outcome.merged_from_item_id,
+    )
+
+
+@admin_router.post("/media/{item_id}/tmdb-override", response_model=MediaScrapeResponse)
+async def override_media_tmdb_endpoint(
+    item_id: str,
+    payload: TmdbOverrideRequest,
+    request: Request,
+    _admin: AdminAuthContext = Depends(require_admin),
+) -> MediaScrapeResponse:
+    scraper: ScraperService = request.app.state.scraper_service
+    try:
+        outcome = await scraper.override_tmdb(
+            item_id,
+            tmdb_id=payload.tmdb_id,
+            lock_metadata=payload.lock_metadata,
+        )
+    except ScraperConfigError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ScraperNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except TmdbError as exc:
+        code = (
+            status.HTTP_404_NOT_FOUND
+            if exc.status_code == 404
+            else status.HTTP_502_BAD_GATEWAY
+        )
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
+
+    async with request.app.state.session_factory() as session:
+        detail = await _build_media_detail_response(session, outcome.winner_item_id)
+    return MediaScrapeResponse(
+        item=detail,
+        merged=outcome.merged,
+        winner_item_id=outcome.winner_item_id,
+        merged_from_item_id=outcome.merged_from_item_id,
+    )
+
+
+# ── 5b. TMDB Proxy Search, Item Preview & Authenticated Thumbnail Proxy ──────
+
+
+def _build_tmdb_proxy_url(poster_path: str | None, size: str = "w185") -> str | None:
+    if not poster_path:
+        return None
+    return f"/api/admin/tmdb/image?path={quote(poster_path, safe='')}&size={size}"
+
+
+@admin_router.get("/tmdb/search", response_model=TmdbSearchResponse)
+async def search_tmdb_endpoint(
+    request: Request,
+    q: str = Query(min_length=1, max_length=200),
+    media_type: Literal["movie", "tv"] = Query(default="movie"),
+    year: int | None = Query(default=None, ge=1888, le=2100),
+    _admin: AdminAuthContext = Depends(require_admin),
+) -> TmdbSearchResponse:
+    cipher: CredentialCipher = request.app.state.cipher
+    scraper: ScraperService = request.app.state.scraper_service
+    async with request.app.state.session_factory() as session:
+        cfg = await load_scraper_config(session, cipher)
+    if not cfg.tmdb_enabled or not cfg.tmdb_credential:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="请先在系统设置中启用并配置 TMDB 凭据",
+        )
+
+    async with scraper.create_tmdb_client(cfg) as client:
+        try:
+            if media_type == "tv":
+                candidates = await client.search_tv(q, year=year, language=cfg.tmdb_language)
+            else:
+                candidates = await client.search_movies(q, year=year, language=cfg.tmdb_language)
+        except TmdbError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=str(exc),
+            ) from exc
+
+    return TmdbSearchResponse(
+        results=[
+            TmdbCandidateItem(
+                tmdb_id=c.tmdb_id,
+                media_type=c.media_type,
+                title=c.title,
+                original_title=c.original_title,
+                year=c.year,
+                overview=c.overview,
+                vote_average=c.vote_average,
+                poster_proxy_url=_build_tmdb_proxy_url(c.poster_path, "w185"),
+            )
+            for c in candidates
+        ]
+    )
+
+
+@admin_router.get("/tmdb/item/{media_type}/{tmdb_id}", response_model=TmdbCandidateItem)
+async def get_tmdb_item_preview_endpoint(
+    media_type: Literal["movie", "tv"],
+    request: Request,
+    tmdb_id: int = Path(ge=1, le=2_147_483_647),
+    _admin: AdminAuthContext = Depends(require_admin),
+) -> TmdbCandidateItem:
+    cipher: CredentialCipher = request.app.state.cipher
+    scraper: ScraperService = request.app.state.scraper_service
+    async with request.app.state.session_factory() as session:
+        cfg = await load_scraper_config(session, cipher)
+    if not cfg.tmdb_enabled or not cfg.tmdb_credential:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="请先在系统设置中启用并配置 TMDB 凭据",
+        )
+
+    async with scraper.create_tmdb_client(cfg) as client:
+        try:
+            if media_type == "tv":
+                detail = await client.get_tv_details(
+                    tmdb_id,
+                    language=cfg.tmdb_language,
+                    fallback_en=cfg.tmdb_fallback_en,
+                )
+                return TmdbCandidateItem(
+                    tmdb_id=detail.tmdb_id,
+                    media_type="tv",
+                    title=detail.title,
+                    original_title=detail.original_title,
+                    year=detail.year,
+                    overview=detail.overview,
+                    vote_average=detail.community_rating,
+                    poster_proxy_url=_build_tmdb_proxy_url(detail.poster_path, "w185"),
+                )
+            detail_m = await client.get_movie_details(
+                tmdb_id,
+                language=cfg.tmdb_language,
+                fallback_en=cfg.tmdb_fallback_en,
+            )
+            return TmdbCandidateItem(
+                tmdb_id=detail_m.tmdb_id,
+                media_type="movie",
+                title=detail_m.title,
+                original_title=detail_m.original_title,
+                year=detail_m.year,
+                overview=detail_m.overview,
+                vote_average=detail_m.community_rating,
+                poster_proxy_url=_build_tmdb_proxy_url(detail_m.poster_path, "w185"),
+            )
+        except TmdbError as exc:
+            code = (
+                status.HTTP_404_NOT_FOUND
+                if exc.status_code == 404
+                else status.HTTP_502_BAD_GATEWAY
+            )
+            raise HTTPException(status_code=code, detail=str(exc)) from exc
+
+
+@admin_router.get("/tmdb/image")
+async def proxy_tmdb_thumbnail_endpoint(
+    request: Request,
+    path: str = Query(min_length=2),
+    size: Literal["w92", "w185", "w342"] = Query(default="w185"),
+    _admin: AdminAuthContext = Depends(require_admin),
+) -> Response:
+    asset_service: AssetProxyService = request.app.state.asset_service
+    try:
+        asset = await asset_service.get_tmdb_proxy_image(path=path, size=size)
+    except (ValueError, PermissionError) as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except DriveError as exc:
+        code = (
+            status.HTTP_404_NOT_FOUND
+            if exc.status_code == 404
+            else status.HTTP_502_BAD_GATEWAY
+        )
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
+
+    return Response(
+        content=asset.data,
+        media_type=asset.content_type,
+        headers={
+            "ETag": asset.etag,
+            "Cache-Control": "private, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 
@@ -2591,7 +2977,44 @@ async def revoke_session(
     return OkResponse(ok=True)
 
 
-# ── 7. Settings ───────────────────────────────────────────────────────────────
+# ── 7. Settings & Scraper Test ────────────────────────────────────────────────
+
+
+def _build_settings_response(
+    settings: Settings,
+    cfg: dict[str, str],
+    cipher: CredentialCipher,
+) -> SettingsResponse:
+    raw_ttl = cfg.get("redirect_cache_ttl")
+    try:
+        ttl = int(raw_ttl) if raw_ttl is not None else settings.redirect_cache_ttl
+    except ValueError:
+        ttl = settings.redirect_cache_ttl
+    scraper_cfg = load_scraper_config_from_map(cfg, cipher)
+    return SettingsResponse(
+        server_id=cfg.get("server_id", ""),
+        server_name=cfg.get("server_name", settings.server_name),
+        enable_public_users=cfg.get("enable_public_users", "true").lower() == "true",
+        mock_stream_url=cfg.get("mock_stream_url", settings.mock_stream_url),
+        redirect_cache_ttl=ttl,
+        tmdb_enabled=scraper_cfg.tmdb_enabled,
+        tmdb_auth_mode=scraper_cfg.tmdb_auth_mode,
+        tmdb_has_credential=scraper_cfg.tmdb_has_credential,
+        tmdb_credential_mask=scraper_cfg.tmdb_credential_mask,
+        tmdb_language=scraper_cfg.tmdb_language,
+        tmdb_fallback_en=scraper_cfg.tmdb_fallback_en,
+        auto_scrape_on_scan=scraper_cfg.auto_scrape_on_scan,
+        llm_enabled=scraper_cfg.llm_enabled,
+        llm_base_url=scraper_cfg.llm_base_url,
+        llm_has_api_key=scraper_cfg.llm_has_api_key,
+        llm_api_key_mask=scraper_cfg.llm_api_key_mask,
+        llm_model=scraper_cfg.llm_model,
+        version=__version__,
+        db_backend=_db_backend_name(settings.database_url),
+        database_location=_safe_database_location(settings.database_url),
+        data_dir=str(settings.data_dir),
+        cache_dir=str(settings.data_dir / "cache"),
+    )
 
 
 @admin_router.get("/settings", response_model=SettingsResponse)
@@ -2601,24 +3024,9 @@ async def get_settings_endpoint(
     session: AsyncSession = Depends(get_admin_db),
 ) -> SettingsResponse:
     settings: Settings = request.app.state.settings
+    cipher: CredentialCipher = request.app.state.cipher
     cfg = await _load_settings_map(session)
-    raw_ttl = cfg.get("redirect_cache_ttl")
-    try:
-        ttl = int(raw_ttl) if raw_ttl is not None else settings.redirect_cache_ttl
-    except ValueError:
-        ttl = settings.redirect_cache_ttl
-    return SettingsResponse(
-        server_id=cfg.get("server_id", ""),
-        server_name=cfg.get("server_name", settings.server_name),
-        enable_public_users=cfg.get("enable_public_users", "true").lower() == "true",
-        mock_stream_url=cfg.get("mock_stream_url", settings.mock_stream_url),
-        redirect_cache_ttl=ttl,
-        version=__version__,
-        db_backend=_db_backend_name(settings.database_url),
-        database_location=_safe_database_location(settings.database_url),
-        data_dir=str(settings.data_dir),
-        cache_dir=str(settings.data_dir / "cache"),
-    )
+    return _build_settings_response(settings, cfg, cipher)
 
 
 @admin_router.put("/settings", response_model=SettingsResponse)
@@ -2631,27 +3039,123 @@ async def update_settings_endpoint(
     settings: Settings = request.app.state.settings
     playback_service: PlaybackService = request.app.state.playback_service
     asset_service: AssetProxyService = request.app.state.asset_service
-
+    scraper_service: ScraperService = request.app.state.scraper_service
     cipher: CredentialCipher = request.app.state.cipher
+
     raw_mock_url = payload.mock_stream_url.strip()
     mock_url = (
         _validate_http_url(raw_mock_url, field_name="mock_stream_url")
         if raw_mock_url
         else ""
     )
+
+    existing_cfg_map = await _load_settings_map(session)
+    existing_scraper = load_scraper_config_from_map(existing_cfg_map, cipher)
+
+    new_tmdb_enabled = (
+        payload.tmdb_enabled
+        if payload.tmdb_enabled is not None
+        else existing_scraper.tmdb_enabled
+    )
+    new_tmdb_auth_mode = (
+        payload.tmdb_auth_mode
+        if payload.tmdb_auth_mode is not None
+        else existing_scraper.tmdb_auth_mode
+    )
+    new_tmdb_language = (
+        payload.tmdb_language.strip()
+        if payload.tmdb_language is not None and payload.tmdb_language.strip()
+        else existing_scraper.tmdb_language
+    )
+    new_tmdb_fallback_en = (
+        payload.tmdb_fallback_en
+        if payload.tmdb_fallback_en is not None
+        else existing_scraper.tmdb_fallback_en
+    )
+    new_auto_scrape = (
+        payload.auto_scrape_on_scan
+        if payload.auto_scrape_on_scan is not None
+        else existing_scraper.auto_scrape_on_scan
+    )
+
+    new_llm_enabled = (
+        payload.llm_enabled
+        if payload.llm_enabled is not None
+        else existing_scraper.llm_enabled
+    )
+    if payload.llm_base_url is not None:
+        raw_llm_url = payload.llm_base_url.strip()
+        if raw_llm_url:
+            try:
+                new_llm_base_url = validate_llm_base_url(raw_llm_url)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"llm_base_url 无效：{exc}",
+                ) from exc
+        else:
+            new_llm_base_url = ""
+    else:
+        new_llm_base_url = existing_scraper.llm_base_url
+
+    new_llm_model = (
+        payload.llm_model.strip()
+        if payload.llm_model is not None
+        else existing_scraper.llm_model
+    )
+    if new_llm_enabled:
+        if not new_llm_base_url:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="启用 LLM 辅助解析时必须填写合法的 llm_base_url",
+            )
+        if not new_llm_model:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="启用 LLM 辅助解析时必须填写 llm_model",
+            )
+    if not new_llm_model:
+        new_llm_model = "gpt-4o-mini"
+
+    new_tmdb_cred = (
+        payload.tmdb_credential.strip()
+        if payload.tmdb_credential is not None and payload.tmdb_credential.strip()
+        else existing_scraper.tmdb_credential
+    )
+    if payload.llm_api_key is not None and payload.llm_api_key.strip():
+        new_llm_key = payload.llm_api_key.strip()
+    elif (
+        new_llm_base_url
+        and existing_scraper.llm_base_url
+        and normalize_url_origin(new_llm_base_url)
+        == normalize_url_origin(existing_scraper.llm_base_url)
+    ):
+        new_llm_key = existing_scraper.llm_api_key
+    else:
+        new_llm_key = ""
+    encrypted_scraper_secrets = cipher.encrypt_json(
+        {
+            "tmdb_credential": new_tmdb_cred,
+            "llm_api_key": new_llm_key,
+        }
+    )
+
     updates = {
         "server_name": payload.server_name.strip(),
         "enable_public_users": "true" if payload.enable_public_users else "false",
         "mock_stream_url": mock_url,
         "redirect_cache_ttl": str(payload.redirect_cache_ttl),
+        "tmdb_enabled": "true" if new_tmdb_enabled else "false",
+        "tmdb_auth_mode": new_tmdb_auth_mode,
+        "tmdb_language": new_tmdb_language,
+        "tmdb_fallback_en": "true" if new_tmdb_fallback_en else "false",
+        "auto_scrape_on_scan": "true" if new_auto_scrape else "false",
+        "llm_enabled": "true" if new_llm_enabled else "false",
+        "llm_base_url": new_llm_base_url,
+        "llm_model": new_llm_model,
+        SCRAPER_SECRETS_KEY: encrypted_scraper_secrets,
     }
-
-    for key, value in updates.items():
-        row = await session.get(SystemSetting, key)
-        if row is None:
-            session.add(SystemSetting(key=key, value=value))
-        else:
-            row.value = value
+    await upsert_system_settings(session, updates)
 
     # Keep existing mock drive credentials aligned so mock_stream_url hot-reloads cleanly
     mock_drives = (
@@ -2673,17 +3177,88 @@ async def update_settings_endpoint(
     for mock_drive in mock_drives:
         playback_service.invalidate_drive_account(mock_drive.id)
     asset_service.set_mock_stream_url(mock_url)
+    scraper_service.set_mock_stream_url(mock_url)
 
     cfg = await _load_settings_map(session)
-    return SettingsResponse(
-        server_id=cfg.get("server_id", ""),
-        server_name=cfg.get("server_name", settings.server_name),
-        enable_public_users=cfg.get("enable_public_users", "true").lower() == "true",
-        mock_stream_url=cfg.get("mock_stream_url", settings.mock_stream_url),
-        redirect_cache_ttl=int(cfg.get("redirect_cache_ttl", payload.redirect_cache_ttl)),
-        version=__version__,
-        db_backend=_db_backend_name(settings.database_url),
-        database_location=_safe_database_location(settings.database_url),
-        data_dir=str(settings.data_dir),
-        cache_dir=str(settings.data_dir / "cache"),
+    return _build_settings_response(settings, cfg, cipher)
+
+
+@admin_router.post("/settings/test-tmdb", response_model=ScraperTestResponse)
+async def test_tmdb_connection_endpoint(
+    payload: TmdbTestRequest,
+    request: Request,
+    _admin: AdminAuthContext = Depends(require_admin),
+) -> ScraperTestResponse:
+    cipher: CredentialCipher = request.app.state.cipher
+    scraper: ScraperService = request.app.state.scraper_service
+    async with request.app.state.session_factory() as session:
+        cfg = await load_scraper_config(session, cipher)
+
+    effective_cred = (
+        payload.credential.strip()
+        if payload.credential is not None and payload.credential.strip()
+        else cfg.tmdb_credential
     )
+    if not effective_cred:
+        return ScraperTestResponse(ok=False, latency_ms=0, message="请先填写 TMDB 凭据")
+
+    test_cfg = replace(
+        cfg,
+        tmdb_auth_mode=payload.auth_mode,
+        tmdb_credential=effective_cred,
+    )
+    async with scraper.create_tmdb_client(test_cfg) as client:
+        ok, latency_ms, message = await client.test_connection(
+            language=payload.language.strip() or cfg.tmdb_language
+        )
+    return ScraperTestResponse(ok=ok, latency_ms=latency_ms, message=message)
+
+
+@admin_router.post("/settings/test-llm", response_model=ScraperTestResponse)
+async def test_llm_connection_endpoint(
+    payload: LlmTestRequest,
+    request: Request,
+    _admin: AdminAuthContext = Depends(require_admin),
+) -> ScraperTestResponse:
+    cipher: CredentialCipher = request.app.state.cipher
+    async with request.app.state.session_factory() as session:
+        cfg = await load_scraper_config(session, cipher)
+
+    raw_base_url = payload.base_url.strip()
+    effective_base_raw = raw_base_url or cfg.llm_base_url
+    if not effective_base_raw:
+        return ScraperTestResponse(ok=False, latency_ms=0, message="请先填写 LLM Base URL")
+
+    try:
+        validated_base_url = validate_llm_base_url(effective_base_raw)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"LLM Base URL 无效：{exc}",
+        ) from exc
+
+    # Credential-exfiltration guard: only reuse saved llm_api_key when base_url is omitted
+    # OR matches the saved llm_base_url's (scheme, host, port).
+    provided_key = (payload.api_key or "").strip()
+    if provided_key:
+        effective_key = provided_key
+    elif cfg.llm_api_key and (
+        not raw_base_url
+        or (
+            cfg.llm_base_url
+            and normalize_url_origin(validated_base_url)
+            == normalize_url_origin(cfg.llm_base_url)
+        )
+    ):
+        effective_key = cfg.llm_api_key
+    else:
+        effective_key = ""
+
+    effective_model = payload.model.strip() or cfg.llm_model or "gpt-4o-mini"
+    async with OpenAICompatibleLlmClient(
+        base_url=validated_base_url,
+        api_key=effective_key,
+        model=effective_model,
+    ) as client:
+        ok, latency_ms, message = await client.test_connection()
+    return ScraperTestResponse(ok=ok, latency_ms=latency_ms, message=message)

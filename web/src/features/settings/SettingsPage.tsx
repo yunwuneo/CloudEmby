@@ -1,14 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { RotateCcw, Save } from 'lucide-react';
-import { apiRequest, getErrorMessage } from '../../lib/api-client';
-import type { SettingsItem, SettingsUpdateRequest } from '../../types/admin';
+import { CheckCircle2, PlugZap, RotateCcw, Save, Sparkles, XCircle } from 'lucide-react';
+import { api, getErrorMessage } from '../../lib/api-client';
+import { cn } from '../../lib/cn';
+import type {
+  ConnectionTestResponse,
+  SettingsResponse,
+  SettingsUpdateRequest,
+  TmdbAuthMode,
+} from '../../types/admin';
 import { PageHeader } from '../../components/layout/PageHeader';
+import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card, CardHeader } from '../../components/ui/Card';
 import { CopyButton } from '../../components/ui/CopyButton';
 import { Input } from '../../components/ui/Input';
 import { QueryErrorState } from '../../components/ui/QueryErrorState';
+import { SegmentedControl } from '../../components/ui/SegmentedControl';
+import { Select } from '../../components/ui/Select';
 import { Skeleton } from '../../components/ui/Skeleton';
 import { Slider } from '../../components/ui/Slider';
 import { Switch } from '../../components/ui/Switch';
@@ -27,17 +36,37 @@ export function SettingsPage() {
 
   const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['settings'],
-    queryFn: () => apiRequest<SettingsItem>('/api/admin/settings'),
+    queryFn: () => api.settings.get(),
   });
 
   const [serverName, setServerName] = useState('');
   const [enablePublicUsers, setEnablePublicUsers] = useState(true);
   const [ttlMinutes, setTtlMinutes] = useState(20);
   const [mockStreamUrl, setMockStreamUrl] = useState('');
+
+  // Phase 3: TMDB & LLM settings
+  const [tmdbEnabled, setTmdbEnabled] = useState(false);
+  const [tmdbAuthMode, setTmdbAuthMode] = useState<TmdbAuthMode>('bearer');
+  const [tmdbCredential, setTmdbCredential] = useState('');
+  const [tmdbLanguage, setTmdbLanguage] = useState('zh-CN');
+  const [tmdbFallbackEn, setTmdbFallbackEn] = useState(true);
+  const [autoScrapeOnScan, setAutoScrapeOnScan] = useState(false);
+
+  const [llmEnabled, setLlmEnabled] = useState(false);
+  const [llmBaseUrl, setLlmBaseUrl] = useState('');
+  const [llmApiKey, setLlmApiKey] = useState('');
+  const [llmModel, setLlmModel] = useState('gpt-4o-mini');
+
+  const [tmdbTestResult, setTmdbTestResult] = useState<ConnectionTestResponse | null>(null);
+  const [llmTestResult, setLlmTestResult] = useState<ConnectionTestResponse | null>(null);
+
   const [errors, setErrors] = useState<{
     serverName?: string;
     ttl?: string;
     mockStreamUrl?: string;
+    tmdbCredential?: string;
+    llmBaseUrl?: string;
+    llmModel?: string;
   }>({});
   const initializedRef = useRef(false);
   const isDirtyRef = useRef(false);
@@ -50,11 +79,21 @@ export function SettingsPage() {
   }, []);
 
   const syncFromServer = useCallback(
-    (settings: SettingsItem) => {
+    (settings: SettingsResponse) => {
       setServerName(settings.server_name);
       setEnablePublicUsers(settings.enable_public_users);
       setTtlMinutes(clampTtlMinutes(settings.redirect_cache_ttl));
       setMockStreamUrl(settings.mock_stream_url);
+      setTmdbEnabled(settings.tmdb_enabled);
+      setTmdbAuthMode(settings.tmdb_auth_mode);
+      setTmdbCredential('');
+      setTmdbLanguage(settings.tmdb_language || 'zh-CN');
+      setTmdbFallbackEn(settings.tmdb_fallback_en);
+      setAutoScrapeOnScan(settings.auto_scrape_on_scan);
+      setLlmEnabled(settings.llm_enabled);
+      setLlmBaseUrl(settings.llm_base_url);
+      setLlmApiKey('');
+      setLlmModel(settings.llm_model || 'gpt-4o-mini');
       setErrors({});
     },
     [clampTtlMinutes],
@@ -68,9 +107,35 @@ export function SettingsPage() {
       serverName !== data.server_name ||
       enablePublicUsers !== data.enable_public_users ||
       ttlSeconds !== data.redirect_cache_ttl ||
-      mockStreamUrl !== data.mock_stream_url
+      mockStreamUrl !== data.mock_stream_url ||
+      tmdbEnabled !== data.tmdb_enabled ||
+      tmdbAuthMode !== data.tmdb_auth_mode ||
+      tmdbCredential !== '' ||
+      tmdbLanguage !== data.tmdb_language ||
+      tmdbFallbackEn !== data.tmdb_fallback_en ||
+      autoScrapeOnScan !== data.auto_scrape_on_scan ||
+      llmEnabled !== data.llm_enabled ||
+      llmBaseUrl !== data.llm_base_url ||
+      llmApiKey !== '' ||
+      llmModel !== data.llm_model
     );
-  }, [data, serverName, enablePublicUsers, ttlSeconds, mockStreamUrl]);
+  }, [
+    data,
+    serverName,
+    enablePublicUsers,
+    ttlSeconds,
+    mockStreamUrl,
+    tmdbEnabled,
+    tmdbAuthMode,
+    tmdbCredential,
+    tmdbLanguage,
+    tmdbFallbackEn,
+    autoScrapeOnScan,
+    llmEnabled,
+    llmBaseUrl,
+    llmApiKey,
+    llmModel,
+  ]);
 
   isDirtyRef.current = isDirty;
 
@@ -83,11 +148,7 @@ export function SettingsPage() {
   }, [data, syncFromServer]);
 
   const saveMutation = useMutation({
-    mutationFn: (payload: SettingsUpdateRequest) =>
-      apiRequest<SettingsItem>('/api/admin/settings', {
-        method: 'PUT',
-        body: payload,
-      }),
+    mutationFn: (payload: SettingsUpdateRequest) => api.settings.update(payload),
     onSuccess: (updated) => {
       syncFromServer(updated);
       queryClient.setQueryData(['settings'], updated);
@@ -100,13 +161,96 @@ export function SettingsPage() {
     },
   });
 
+  const testTmdbMutation = useMutation({
+    mutationFn: () =>
+      api.settings.testTmdb({
+        auth_mode: tmdbAuthMode,
+        credential: tmdbCredential.trim() || null,
+        language: tmdbLanguage,
+      }),
+    onSuccess: (res) => {
+      setTmdbTestResult(res);
+    },
+    onError: (err) => {
+      setTmdbTestResult({
+        ok: false,
+        latency_ms: 0,
+        message: getErrorMessage(err, 'TMDB 连接测试失败'),
+      });
+    },
+  });
+
+  const testLlmMutation = useMutation({
+    mutationFn: (normalizedBaseUrl: string) =>
+      api.settings.testLlm({
+        base_url: normalizedBaseUrl,
+        api_key: llmApiKey.trim() || null,
+        model: llmModel.trim(),
+      }),
+    onSuccess: (res) => {
+      setLlmTestResult(res);
+    },
+    onError: (err) => {
+      setLlmTestResult({
+        ok: false,
+        latency_ms: 0,
+        message: getErrorMessage(err, 'LLM 连接测试失败'),
+      });
+    },
+  });
+
   const handleReset = () => {
     if (!data) return;
     syncFromServer(data);
+    setTmdbTestResult(null);
+    setLlmTestResult(null);
+  };
+
+  const validateHttpUrl = (raw: string): string | null => {
+    try {
+      const u = new URL(raw);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+        return 'URL 必须以 http:// 或 https:// 开头';
+      }
+      return null;
+    } catch {
+      return '请输入有效的 URL 地址';
+    }
+  };
+
+  const handleTestTmdb = () => {
+    if (!tmdbCredential.trim() && !data?.tmdb_has_credential) {
+      setErrors((p) => ({ ...p, tmdbCredential: '请先输入 TMDB 凭据后再测试连接' }));
+      return;
+    }
+    setErrors((p) => ({ ...p, tmdbCredential: undefined }));
+    testTmdbMutation.mutate();
+  };
+
+  const handleTestLlm = () => {
+    const trimmedUrl = llmBaseUrl.trim().replace(/\/+$/, '');
+    const trimmedModel = llmModel.trim();
+    const nextErr: { llmBaseUrl?: string; llmModel?: string } = {};
+    if (!trimmedUrl) {
+      nextErr.llmBaseUrl = '请输入 API Base URL';
+    } else {
+      const urlErr = validateHttpUrl(trimmedUrl);
+      if (urlErr) nextErr.llmBaseUrl = urlErr;
+    }
+    if (!trimmedModel) {
+      nextErr.llmModel = '请输入 Model 名称';
+    }
+    if (nextErr.llmBaseUrl || nextErr.llmModel) {
+      setErrors((p) => ({ ...p, ...nextErr }));
+      return;
+    }
+    setErrors((p) => ({ ...p, llmBaseUrl: undefined, llmModel: undefined }));
+    testLlmMutation.mutate(trimmedUrl);
   };
 
   const handleSubmit = (event: FormEvent) => {
     event.preventDefault();
+    if (saveMutation.isPending) return;
     const next: typeof errors = {};
     const trimmedName = serverName.trim();
     if (!trimmedName) {
@@ -117,15 +261,36 @@ export function SettingsPage() {
     }
     const trimmedUrl = mockStreamUrl.trim();
     if (trimmedUrl) {
-      try {
-        const u = new URL(trimmedUrl);
-        if (u.protocol !== 'http:' && u.protocol !== 'https:') {
-          next.mockStreamUrl = '测试流地址必须以 http:// 或 https:// 开头';
-        }
-      } catch {
-        next.mockStreamUrl = '请输入有效的 URL 地址';
+      const urlErr = validateHttpUrl(trimmedUrl);
+      if (urlErr) {
+        next.mockStreamUrl =
+          urlErr === 'URL 必须以 http:// 或 https:// 开头'
+            ? '测试流地址必须以 http:// 或 https:// 开头'
+            : urlErr;
       }
     }
+
+    if (tmdbEnabled && !tmdbCredential.trim() && !data?.tmdb_has_credential) {
+      next.tmdbCredential = '启用 TMDB 刮削时请填写认证凭据';
+    }
+
+    const trimmedLlmBaseUrl = llmBaseUrl.trim().replace(/\/+$/, '');
+    const trimmedLlmModel = llmModel.trim();
+    if (llmEnabled) {
+      if (!trimmedLlmBaseUrl) {
+        next.llmBaseUrl = '启用 LLM 兜底识别时请填写 API Base URL';
+      } else {
+        const urlErr = validateHttpUrl(trimmedLlmBaseUrl);
+        if (urlErr) next.llmBaseUrl = urlErr;
+      }
+      if (!trimmedLlmModel) {
+        next.llmModel = '启用 LLM 兜底识别时请填写 Model 名称';
+      }
+    } else if (trimmedLlmBaseUrl) {
+      const urlErr = validateHttpUrl(trimmedLlmBaseUrl);
+      if (urlErr) next.llmBaseUrl = urlErr;
+    }
+
     setErrors(next);
     if (Object.keys(next).length > 0) return;
 
@@ -134,6 +299,16 @@ export function SettingsPage() {
       enable_public_users: enablePublicUsers,
       redirect_cache_ttl: ttlSeconds,
       mock_stream_url: trimmedUrl,
+      tmdb_enabled: tmdbEnabled,
+      tmdb_auth_mode: tmdbAuthMode,
+      tmdb_credential: tmdbCredential.trim() ? tmdbCredential.trim() : null,
+      tmdb_language: tmdbLanguage,
+      tmdb_fallback_en: tmdbFallbackEn,
+      auto_scrape_on_scan: autoScrapeOnScan,
+      llm_enabled: llmEnabled,
+      llm_base_url: trimmedLlmBaseUrl,
+      llm_api_key: llmApiKey.trim() ? llmApiKey.trim() : null,
+      llm_model: trimmedLlmModel || 'gpt-4o-mini',
     });
   };
 
@@ -286,7 +461,313 @@ export function SettingsPage() {
         </div>
       </Card>
 
-      {/* Card 3: Read-only runtime info */}
+      {/* Metadata Scraping Section (TMDB & LLM) */}
+      <div className="pt-2 space-y-0.5">
+        <h2 className="text-[13px] font-semibold text-ink-primary">
+          元数据刮削配置（TMDB &amp; LLM）
+        </h2>
+        <p className="text-[12px] text-ink-muted">
+          三层漏斗架构：第一层 NFO / 规则 → 第二层轻量 LLM 兜底 → 第三层 TMDB 官方元数据与代理海报
+        </p>
+      </div>
+
+      {/* Card 3: TMDB Metadata Scraping */}
+      <Card>
+        <CardHeader
+          title="TMDB 元数据刮削"
+          description="对接 TMDB API v3 拉取中文片名、剧情简介、演职员、分级与代理缓存海报。"
+          actions={
+            tmdbEnabled ? (
+              <Badge variant="ok" dot>
+                已启用
+              </Badge>
+            ) : (
+              <Badge variant="neutral">未启用</Badge>
+            )
+          }
+        />
+        <div className="space-y-4 p-5">
+          <Switch
+            label="启用 TMDB 元数据刮削"
+            description="开启后支持手动/批量刮削，并可在入库扫描后自动补全官方元数据。"
+            checked={tmdbEnabled}
+            onChange={(val) => {
+              setTmdbEnabled(val);
+              if (!val && errors.tmdbCredential) {
+                setErrors((p) => ({ ...p, tmdbCredential: undefined }));
+              }
+            }}
+          />
+
+          <div
+            className={cn(
+              'space-y-4 border-t border-border-subtle pt-4 transition-opacity',
+              !tmdbEnabled && 'opacity-65',
+            )}
+          >
+            <div className="space-y-1.5">
+              <label className="block text-[12.5px] font-medium text-ink-secondary">
+                认证方式
+              </label>
+              <SegmentedControl<TmdbAuthMode>
+                ariaLabel="TMDB 认证方式"
+                value={tmdbAuthMode}
+                onChange={(val) => {
+                  setTmdbAuthMode(val);
+                  setTmdbTestResult(null);
+                }}
+                options={[
+                  { value: 'bearer', label: 'Read Access Token (推荐)' },
+                  { value: 'api_key', label: 'API Key (v3)' },
+                ]}
+              />
+            </div>
+
+            <Input
+              type="password"
+              mono
+              autoComplete="new-password"
+              required={tmdbEnabled && !data.tmdb_has_credential}
+              label={
+                tmdbAuthMode === 'bearer'
+                  ? 'TMDB Read Access Token (v4 Bearer)'
+                  : 'TMDB API Key (v3)'
+              }
+              value={tmdbCredential}
+              onChange={(e) => {
+                setTmdbCredential(e.target.value);
+                setTmdbTestResult(null);
+                if (errors.tmdbCredential) {
+                  setErrors((p) => ({ ...p, tmdbCredential: undefined }));
+                }
+              }}
+              placeholder={
+                data.tmdb_has_credential
+                  ? `已保存（${data.tmdb_credential_mask || '••••••••'}），留空则保留原密文`
+                  : tmdbAuthMode === 'bearer'
+                    ? '粘贴 TMDB v4 Read Access Token'
+                    : '粘贴 TMDB v3 API Key'
+              }
+              hint="凭据采用 Fernet 加密存储，接口永不下发明文；留空保存将保留原有密文。"
+              error={errors.tmdbCredential}
+            />
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <Select
+                label="首选元数据语言"
+                value={tmdbLanguage}
+                onChange={(e) => {
+                  setTmdbLanguage(e.target.value);
+                  setTmdbTestResult(null);
+                }}
+                options={[
+                  { value: 'zh-CN', label: '简体中文 (zh-CN)' },
+                  { value: 'en-US', label: 'English (en-US)' },
+                  { value: 'ja-JP', label: '日本語 (ja-JP)' },
+                ]}
+              />
+
+              <div className="flex items-center sm:pt-5">
+                <Switch
+                  label="英文简介回退"
+                  description="当首选语言暂无剧情简介时，自动回退拉取 en-US 简介补全。"
+                  checked={tmdbFallbackEn}
+                  onChange={setTmdbFallbackEn}
+                />
+              </div>
+            </div>
+
+            <div className="border-t border-border-subtle pt-4">
+              <Switch
+                label="扫描入库后自动刮削"
+                description="目录扫描新增逻辑条目后自动后台异步排队刮削，不阻塞网盘入库流程。"
+                checked={autoScrapeOnScan}
+                onChange={setAutoScrapeOnScan}
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 border-t border-border-subtle pt-4">
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={testTmdbMutation.isPending}
+              icon={<PlugZap className="h-3.5 w-3.5" strokeWidth={1.75} />}
+              onClick={handleTestTmdb}
+            >
+              测试 TMDB 连接
+            </Button>
+
+            {tmdbTestResult && (
+              <div
+                className={cn(
+                  'animate-fade-in flex min-w-0 flex-1 items-center gap-2 rounded-lg border px-3 py-1.5 text-[12px]',
+                  tmdbTestResult.ok
+                    ? 'border-status-ok-border bg-status-ok-bg text-status-ok-text'
+                    : 'border-status-danger-border bg-status-danger-bg text-status-danger-text',
+                )}
+              >
+                {tmdbTestResult.ok ? (
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" strokeWidth={2} />
+                ) : (
+                  <XCircle className="h-3.5 w-3.5 shrink-0" strokeWidth={2} />
+                )}
+                <span className="min-w-0 break-words leading-snug">
+                  {tmdbTestResult.ok ? (
+                    <>
+                      连通正常 ·{' '}
+                      <span className="font-mono tabular-nums">
+                        {tmdbTestResult.latency_ms}ms
+                      </span>
+                      {tmdbTestResult.message ? ` · ${tmdbTestResult.message}` : ''}
+                    </>
+                  ) : (
+                    tmdbTestResult.message || 'TMDB 连接测试失败'
+                  )}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+      </Card>
+
+      {/* Card 4: Lightweight LLM Fallback */}
+      <Card>
+        <CardHeader
+          title="轻量 LLM 兜底识别（OpenAI 兼容）"
+          description="兼容 OpenAI Chat Completions 协议（GPT-4o-mini / DeepSeek / Ollama）。"
+          actions={
+            llmEnabled ? (
+              <Badge variant="ok" dot>
+                已启用
+              </Badge>
+            ) : (
+              <Badge variant="neutral">可选增强</Badge>
+            )
+          }
+        />
+        <div className="space-y-4 p-5">
+          <div className="flex items-start gap-2.5 rounded-lg border border-border-subtle bg-surface-subtle px-3.5 py-2.5 text-[12px] leading-relaxed text-ink-secondary">
+            <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-accent-text" strokeWidth={1.75} />
+            <span>
+              <strong className="font-medium text-ink-primary">省 Token 触发机制：</strong>
+              仅在第一层 NFO / 文件名规则与 guessit 无法匹配 TMDB 时，按目录粒度调用一次 LLM
+              提取标准片名并写入目录级缓存（<code className="font-mono text-[11.5px]">scrape_directory_cache</code>），常规规范命名零 Token 消耗。
+            </span>
+          </div>
+
+          <Switch
+            label="启用 LLM 兜底识别"
+            description="对命名不规范、含大量字幕组标签的杂乱目录启用智能片名提取。"
+            checked={llmEnabled}
+            onChange={(val) => {
+              setLlmEnabled(val);
+              if (!val) {
+                setErrors((p) => ({ ...p, llmBaseUrl: undefined, llmModel: undefined }));
+              }
+            }}
+          />
+
+          <div
+            className={cn(
+              'space-y-4 border-t border-border-subtle pt-4 transition-opacity',
+              !llmEnabled && 'opacity-65',
+            )}
+          >
+            <Input
+              mono
+              required={llmEnabled}
+              label="API Base URL"
+              value={llmBaseUrl}
+              onChange={(e) => {
+                setLlmBaseUrl(e.target.value);
+                setLlmTestResult(null);
+                if (errors.llmBaseUrl) setErrors((p) => ({ ...p, llmBaseUrl: undefined }));
+              }}
+              placeholder="https://api.example.com/v1"
+              hint="兼容标准 OpenAI /v1 端点，提交前自动去除末尾 /。"
+              error={errors.llmBaseUrl}
+            />
+
+            <Input
+              type="password"
+              mono
+              autoComplete="new-password"
+              label="API Key"
+              value={llmApiKey}
+              onChange={(e) => {
+                setLlmApiKey(e.target.value);
+                setLlmTestResult(null);
+              }}
+              placeholder={
+                data.llm_has_api_key
+                  ? `已保存（${data.llm_api_key_mask || '••••••••'}），留空则保留原密文`
+                  : '输入 API Key（本地 Ollama 可留空）'
+              }
+              hint="留空保留库内原密文；本地免密 Ollama 场景允许显式留空。"
+            />
+
+            <Input
+              mono
+              required={llmEnabled}
+              label="Model 名称"
+              value={llmModel}
+              onChange={(e) => {
+                setLlmModel(e.target.value);
+                setLlmTestResult(null);
+                if (errors.llmModel) setErrors((p) => ({ ...p, llmModel: undefined }));
+              }}
+              placeholder="gpt-4o-mini"
+              hint="推荐轻量高性价比模型，如 gpt-4o-mini、deepseek-chat。"
+              error={errors.llmModel}
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3 border-t border-border-subtle pt-4">
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={testLlmMutation.isPending}
+              icon={<PlugZap className="h-3.5 w-3.5" strokeWidth={1.75} />}
+              onClick={handleTestLlm}
+            >
+              测试 LLM 连接
+            </Button>
+
+            {llmTestResult && (
+              <div
+                className={cn(
+                  'animate-fade-in flex min-w-0 flex-1 items-center gap-2 rounded-lg border px-3 py-1.5 text-[12px]',
+                  llmTestResult.ok
+                    ? 'border-status-ok-border bg-status-ok-bg text-status-ok-text'
+                    : 'border-status-danger-border bg-status-danger-bg text-status-danger-text',
+                )}
+              >
+                {llmTestResult.ok ? (
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" strokeWidth={2} />
+                ) : (
+                  <XCircle className="h-3.5 w-3.5 shrink-0" strokeWidth={2} />
+                )}
+                <span className="min-w-0 break-words leading-snug">
+                  {llmTestResult.ok ? (
+                    <>
+                      模型可用 ·{' '}
+                      <span className="font-mono tabular-nums">
+                        {llmTestResult.latency_ms}ms
+                      </span>
+                      {llmTestResult.message ? ` · ${llmTestResult.message}` : ''}
+                    </>
+                  ) : (
+                    llmTestResult.message || 'LLM 连接测试失败'
+                  )}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+      </Card>
+
+      {/* Card 5: Read-only runtime info */}
       <Card>
         <CardHeader title="运行环境与持久化存储" description="只读观测信息，变更需通过环境变量或配置文件重启生效。" />
         <dl className="grid grid-cols-1 gap-x-6 gap-y-3.5 p-5 sm:grid-cols-2">

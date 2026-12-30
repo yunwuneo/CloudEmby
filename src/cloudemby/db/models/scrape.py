@@ -1,4 +1,4 @@
-"""Directory-level scrape cache ORM model (prepared for Phase 3)."""
+"""Directory-level scrape cache and library scrape task ORM models."""
 
 from __future__ import annotations
 
@@ -48,3 +48,32 @@ class ScrapeDirectoryCache(Base, UUID32PrimaryKeyMixin):
         onupdate=utcnow,
         nullable=False,
     )
+
+
+class ScrapeTask(Base, UUID32PrimaryKeyMixin):
+    """Execution record for an asynchronous library-wide metadata scrape batch."""
+
+    __tablename__ = "scrape_tasks"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'running', 'succeeded', 'failed')",
+            name="status_valid",
+        ),
+    )
+
+    library_id: Mapped[str] = mapped_column(
+        String(32),
+        ForeignKey("libraries.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    status: Mapped[str] = mapped_column(String(16), default="pending", nullable=False)
+    total_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    processed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    succeeded_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    failed_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    skipped_locked_items: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, nullable=False)

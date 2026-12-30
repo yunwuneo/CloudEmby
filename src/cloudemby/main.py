@@ -39,6 +39,7 @@ from cloudemby.providers.drive115 import Drive115OAuthManager
 from cloudemby.scanner.scheduler import ScanScheduler
 from cloudemby.scanner.seed import seed_initial_data
 from cloudemby.scanner.service import ScannerService
+from cloudemby.scraper.service import ScraperService
 from cloudemby.services.assets import AssetProxyService
 from cloudemby.services.auth import AuthService
 from cloudemby.services.media import MediaQueryService
@@ -264,6 +265,14 @@ def create_app(
         app.state.oauth_baidu_manager = oauth_baidu_manager
         app.state.proxy_http_client = proxy_http_client
         app.state.background_tasks: set[asyncio.Task[Any]] = set()
+        scraper_service = ScraperService(
+            session_factory,
+            cipher,
+            background_tasks=app.state.background_tasks,
+            mock_stream_url=runtime_settings.mock_stream_url,
+        )
+        scanner_service.set_scraper_service(scraper_service)
+        app.state.scraper_service = scraper_service
         scan_scheduler = ScanScheduler(
             session_factory,
             scanner_service,
@@ -274,6 +283,11 @@ def create_app(
         recovered = await scanner_service.recover_stale_scan_tasks()
         if recovered:
             logger.warning("Recovered %d stale scan task(s) from previous run.", recovered)
+        recovered_scrapes = await scraper_service.recover_zombie_tasks()
+        if recovered_scrapes:
+            logger.warning(
+                "Recovered %d stale scrape task(s) from previous run.", recovered_scrapes
+            )
 
         async with session_factory() as session:
             await seed_initial_data(session, runtime_settings, cipher)
@@ -295,6 +309,7 @@ def create_app(
             )
             if persisted_mock_url is not None:
                 asset_service.set_mock_stream_url(persisted_mock_url)
+                scraper_service.set_mock_stream_url(persisted_mock_url)
 
         if runtime_settings.enable_scan_scheduler:
             scan_scheduler.start()

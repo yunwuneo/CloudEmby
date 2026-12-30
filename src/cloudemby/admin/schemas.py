@@ -367,6 +367,9 @@ class MediaListItem(BaseModel):
     tmdb_id: int | None = None
     match_key: str
     match_source: str
+    metadata_locked: bool = False
+    scrape_status: Literal["scraped", "unscraped", "failed"] = "unscraped"
+    scrape_error: str | None = None
     runtime_ticks: int | None = None
     runtime_source: str
     source_count: int
@@ -453,6 +456,9 @@ class MediaDetailResponse(BaseModel):
     tmdb_id: int | None = None
     match_key: str
     match_source: str
+    metadata_locked: bool = False
+    scrape_status: Literal["scraped", "unscraped", "failed"] = "unscraped"
+    scrape_error: str | None = None
     overview: str | None = None
     genres: list[str]
     official_rating: str | None = None
@@ -466,6 +472,64 @@ class MediaDetailResponse(BaseModel):
     media_files: list[MediaFileDetail]
     play_states: list[PlayStateDetail]
     seasons: list[SeasonDetail]
+
+
+class MediaPatchRequest(BaseModel):
+    metadata_locked: bool
+
+
+class MediaScrapeRequest(BaseModel):
+    force: bool = False
+
+
+class MediaScrapeResponse(BaseModel):
+    item: MediaDetailResponse
+    merged: bool
+    winner_item_id: str
+    merged_from_item_id: str | None = None
+
+
+class TmdbOverrideRequest(BaseModel):
+    tmdb_id: int = Field(ge=1, le=2_147_483_647)
+    lock_metadata: bool = True
+
+
+class TmdbCandidateItem(BaseModel):
+    tmdb_id: int
+    media_type: Literal["movie", "tv"]
+    title: str
+    original_title: str | None = None
+    year: int | None = None
+    overview: str | None = None
+    vote_average: float | None = None
+    poster_proxy_url: str | None = None
+
+
+class TmdbSearchResponse(BaseModel):
+    results: list[TmdbCandidateItem]
+
+
+class LibraryScrapeRequest(BaseModel):
+    force: bool = False
+
+
+class ScrapeTaskItem(BaseModel):
+    id: str
+    library_id: str
+    library_name: str | None = None
+    status: str
+    total_items: int
+    processed_items: int
+    succeeded_items: int
+    failed_items: int
+    skipped_locked_items: int
+    error_message: str | None = None
+    started_at: str | None = None
+    finished_at: str | None = None
+
+
+class ScrapeTaskListResponse(BaseModel):
+    items: list[ScrapeTaskItem]
 
 
 # ── 6. Users & Sessions ───────────────────────────────────────────────────────
@@ -521,7 +585,7 @@ class SessionListResponse(BaseModel):
     items: list[SessionItem]
 
 
-# ── 7. Settings ───────────────────────────────────────────────────────────────
+# ── 7. Settings & Scraper Test ────────────────────────────────────────────────
 
 
 class SettingsResponse(BaseModel):
@@ -530,6 +594,18 @@ class SettingsResponse(BaseModel):
     enable_public_users: bool
     mock_stream_url: str
     redirect_cache_ttl: int
+    tmdb_enabled: bool = False
+    tmdb_auth_mode: Literal["bearer", "api_key"] = "bearer"
+    tmdb_has_credential: bool = False
+    tmdb_credential_mask: str = ""
+    tmdb_language: str = "zh-CN"
+    tmdb_fallback_en: bool = True
+    auto_scrape_on_scan: bool = False
+    llm_enabled: bool = False
+    llm_base_url: str = ""
+    llm_has_api_key: bool = False
+    llm_api_key_mask: str = ""
+    llm_model: str = "gpt-4o-mini"
     version: str
     db_backend: str
     database_location: str
@@ -542,3 +618,31 @@ class SettingsUpdateRequest(BaseModel):
     enable_public_users: bool
     mock_stream_url: str = ""
     redirect_cache_ttl: int = Field(ge=900, le=1800)
+    tmdb_enabled: bool | None = None
+    tmdb_auth_mode: Literal["bearer", "api_key"] | None = None
+    tmdb_credential: str | None = None
+    tmdb_language: str | None = Field(default=None, min_length=2, max_length=16)
+    tmdb_fallback_en: bool | None = None
+    auto_scrape_on_scan: bool | None = None
+    llm_enabled: bool | None = None
+    llm_base_url: str | None = None
+    llm_api_key: str | None = None
+    llm_model: str | None = Field(default=None, max_length=128)
+
+
+class TmdbTestRequest(BaseModel):
+    auth_mode: Literal["bearer", "api_key"] = "bearer"
+    credential: str | None = None
+    language: str = "zh-CN"
+
+
+class LlmTestRequest(BaseModel):
+    base_url: str = ""
+    api_key: str | None = None
+    model: str = "gpt-4o-mini"
+
+
+class ScraperTestResponse(BaseModel):
+    ok: bool
+    latency_ms: int
+    message: str

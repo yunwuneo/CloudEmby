@@ -7,6 +7,7 @@ import io
 import logging
 import math
 import os
+import re
 import tempfile
 import time
 from dataclasses import dataclass
@@ -38,6 +39,8 @@ _MAX_IMAGE_DIMENSION = 4096
 _MAX_IMAGE_REDIRECTS = 5
 _REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
 _ALLOWED_REMOTE_IMAGE_HOSTS = frozenset({"image.tmdb.org"})
+_TMDB_PROXY_PATH_RE = re.compile(r"^/[A-Za-z0-9_.-]+\.(jpg|jpeg|png|webp)$", re.IGNORECASE)
+_ALLOWED_TMDB_PROXY_SIZES = frozenset({"w92", "w185", "w342"})
 _ALLOWED_IMAGE_CONTENT_TYPES = {
     "image/jpeg": ".jpg",
     "image/jpg": ".jpg",
@@ -488,6 +491,16 @@ class AssetProxyService:
 
         return self._maybe_resize_asset(asset, max_width=max_width, max_height=max_height)
 
+    async def get_tmdb_proxy_image(self, *, path: str, size: str = "w185") -> AssetResult:
+        """Fetch and disk-cache a TMDB thumbnail image for the admin search UI."""
+        cleaned_path = (path or "").strip()
+        if not _TMDB_PROXY_PATH_RE.fullmatch(cleaned_path):
+            raise ValueError("Invalid TMDB image path")
+        if size not in _ALLOWED_TMDB_PROXY_SIZES:
+            raise ValueError(f"Invalid TMDB thumbnail size: {size!r}")
+        url = f"https://image.tmdb.org/t/p/{size}{cleaned_path}"
+        return await self._fetch_and_cache_remote_image(url)
+
     def _maybe_resize_asset(
         self,
         asset: AssetResult,
@@ -603,49 +616,57 @@ class AssetProxyService:
             current_url = initial_url
             raw_ct = ""
             ext = ""
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(15.0),
-                follow_redirects=False,
-            ) as client:
-                for hop in range(_MAX_IMAGE_REDIRECTS + 1):
-                    current_url = _validate_remote_image_url(current_url)
-                    async with client.stream("GET", current_url) as response:
-                        if response.status_code in _REDIRECT_STATUS_CODES:
-                            if hop >= _MAX_IMAGE_REDIRECTS:
-                                raise DriveError(
-                                    "Too many redirects while fetching remote image",
-                                    status_code=502,
+            try:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(15.0),
+                    follow_redirects=False,
+                ) as client:
+                    for hop in range(_MAX_IMAGE_REDIRECTS + 1):
+                        current_url = _validate_remote_image_url(current_url)
+                        async with client.stream("GET", current_url) as response:
+                            if response.status_code in _REDIRECT_STATUS_CODES:
+                                if hop >= _MAX_IMAGE_REDIRECTS:
+                                    raise DriveError(
+                                        "Too many redirects while fetching remote image",
+                                        status_code=502,
+                                    )
+                                location = response.headers.get("location", "").strip()
+                                if not location:
+                                    raise DriveError(
+                                        "Remote image redirect missing Location header",
+                                        status_code=502,
+                                    )
+                                current_url = _validate_remote_image_url(
+                                    urljoin(current_url, location)
                                 )
-                            location = response.headers.get("location", "").strip()
-                            if not location:
+                                continue
+                            if response.status_code != 200:
                                 raise DriveError(
-                                    "Remote image redirect missing Location header",
-                                    status_code=502,
+                                    f"Remote image fetch failed with HTTP {response.status_code}",
+                                    status_code=response.status_code,
                                 )
-                            current_url = _validate_remote_image_url(
-                                urljoin(current_url, location)
+                            raw_ct = (
+                                response.headers.get("content-type", "")
+                                .split(";", 1)[0]
+                                .strip()
+                                .lower()
                             )
-                            continue
-                        if response.status_code != 200:
-                            raise DriveError(
-                                f"Remote image fetch failed with HTTP {response.status_code}",
-                                status_code=response.status_code,
-                            )
-                        raw_ct = (
-                            response.headers.get("content-type", "")
-                            .split(";", 1)[0]
-                            .strip()
-                            .lower()
-                        )
-                        ext = _ALLOWED_IMAGE_CONTENT_TYPES.get(raw_ct, "")
-                        if not ext:
-                            raise ValueError(f"Disallowed remote image content-type: {raw_ct!r}")
-                        async for chunk in response.aiter_bytes(chunk_size=65536):
-                            total += len(chunk)
-                            if total > _MAX_ASSET_BYTES:
-                                raise ValueError("Remote image exceeds 10 MB limit")
-                            chunks.append(chunk)
-                        break
+                            ext = _ALLOWED_IMAGE_CONTENT_TYPES.get(raw_ct, "")
+                            if not ext:
+                                raise ValueError(
+                                    f"Disallowed remote image content-type: {raw_ct!r}"
+                                )
+                            async for chunk in response.aiter_bytes(chunk_size=65536):
+                                total += len(chunk)
+                                if total > _MAX_ASSET_BYTES:
+                                    raise ValueError("Remote image exceeds 10 MB limit")
+                                chunks.append(chunk)
+                            break
+            except httpx.HTTPError as exc:
+                raise DriveError(
+                    f"Remote image network error ({type(exc).__name__})",
+                    status_code=502,
+                ) from None
 
             data = b"".join(chunks)
             target = _sharded_cache_path(self._poster_cache_dir, digest, ext)

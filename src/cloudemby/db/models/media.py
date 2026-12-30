@@ -36,7 +36,7 @@ class MediaItem(Base, UUID32PrimaryKeyMixin, TimestampMixin):
             name="item_type_valid",
         ),
         CheckConstraint(
-            "match_source IN ('filename', 'nfo', 'tmdb', 'manual')",
+            "match_source IN ('filename', 'nfo', 'rule', 'llm', 'tmdb', 'manual')",
             name="match_source_valid",
         ),
         CheckConstraint(
@@ -143,6 +143,8 @@ class MediaItem(Base, UUID32PrimaryKeyMixin, TimestampMixin):
     backdrop_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     still_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     image_tag: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    scrape_attempted_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    scrape_error: Mapped[str | None] = mapped_column(Text, nullable=True)
     date_added: Mapped[datetime] = mapped_column(UTCDateTime(), default=utcnow, nullable=False)
 
     files: Mapped[list[MediaFile]] = relationship(back_populates="media_item")

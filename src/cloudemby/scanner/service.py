@@ -96,12 +96,18 @@ class ScannerService:
         cipher: CredentialCipher,
         *,
         mock_stream_url: str | None = None,
+        scraper_service: Any | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._cipher = cipher
         self._mock_stream_url = mock_stream_url
+        self._scraper_service = scraper_service
         self._mount_locks: dict[str, asyncio.Lock] = {}
         self._reserved_mounts: set[str] = set()
+
+    def set_scraper_service(self, scraper_service: Any | None) -> None:
+        """Attach optional ScraperService for post-scan auto-scraping."""
+        self._scraper_service = scraper_service
 
     @property
     def cipher(self) -> CredentialCipher:
@@ -363,6 +369,15 @@ class ScannerService:
                     task.unavailable_files = unavailable
                     task.finished_at = utcnow()
                 await session.commit()
+            if added > 0 and self._scraper_service is not None:
+                try:
+                    await self._scraper_service.maybe_trigger_auto_scrape(library_id)
+                except Exception:
+                    logger.warning(
+                        "Failed to trigger post-scan auto scrape for library %s",
+                        library_id,
+                        exc_info=True,
+                    )
             return ScanResult(
                 task_id=task_id or "",
                 library_mount_id=library_mount_id,

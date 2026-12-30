@@ -6,7 +6,7 @@ from cloudemby.db.models.library import Library, LibraryMount
 from cloudemby.db.models.media import MediaFile, MediaItem, MediaSubtitle
 from cloudemby.db.models.play_state import UserPlayState
 from cloudemby.db.models.scan import ScanTask
-from cloudemby.db.models.scrape import ScrapeDirectoryCache
+from cloudemby.db.models.scrape import ScrapeDirectoryCache, ScrapeTask
 from cloudemby.db.models.system import SystemSetting
 from cloudemby.db.models.user import User, UserToken
 
@@ -21,6 +21,7 @@ __all__ = [
     "MediaSubtitle",
     "ScanTask",
     "ScrapeDirectoryCache",
+    "ScrapeTask",
     "SystemSetting",
     "User",
     "UserPlayState",

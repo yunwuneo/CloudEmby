@@ -1,5 +1,5 @@
 import { Layers, Search, X } from 'lucide-react';
-import type { LibraryItem, MediaSortField } from '../../types/admin';
+import type { LibraryItem, MediaSortField, ScrapeStatusFilter } from '../../types/admin';
 import { cn } from '../../lib/cn';
 import { Select } from '../../components/ui/Select';
 import { SegmentedControl } from '../../components/ui/SegmentedControl';
@@ -8,11 +8,13 @@ interface MediaFiltersProps {
   libraries: LibraryItem[];
   libraryId: string;
   itemType: '' | 'Movie' | 'Series';
+  scrapeStatus: ScrapeStatusFilter;
   searchInput: string;
   multiSourceOnly: boolean;
   sort: MediaSortField;
   onLibraryChange: (value: string) => void;
   onItemTypeChange: (value: '' | 'Movie' | 'Series') => void;
+  onScrapeStatusChange: (value: ScrapeStatusFilter) => void;
   onSearchChange: (value: string) => void;
   onMultiSourceChange: (value: boolean) => void;
   onSortChange: (value: MediaSortField) => void;
@@ -22,19 +24,21 @@ export function MediaFilters({
   libraries,
   libraryId,
   itemType,
+  scrapeStatus,
   searchInput,
   multiSourceOnly,
   sort,
   onLibraryChange,
   onItemTypeChange,
+  onScrapeStatusChange,
   onSearchChange,
   onMultiSourceChange,
   onSortChange,
 }: MediaFiltersProps) {
   return (
-    <div className="flex flex-wrap items-center gap-2.5">
+    <div className="flex flex-wrap items-center gap-2">
       {/* Search box */}
-      <div className="relative w-full sm:w-[260px]">
+      <div className="relative w-full sm:w-[232px]">
         <Search
           className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted"
           strokeWidth={1.75}
@@ -84,6 +88,22 @@ export function MediaFilters({
         ]}
       />
 
+      {/* Scrape status filter */}
+      <div className="w-[138px]">
+        <Select
+          aria-label="按刮削状态筛选"
+          value={scrapeStatus}
+          onChange={(e) => onScrapeStatusChange(e.target.value as ScrapeStatusFilter)}
+          options={[
+            { value: '', label: '全部刮削状态' },
+            { value: 'scraped', label: '已刮削' },
+            { value: 'unscraped', label: '未刮削' },
+            { value: 'failed', label: '刮削失败' },
+            { value: 'locked', label: '已锁定' },
+          ]}
+        />
+      </div>
+
       {/* Multi-source chip toggle */}
       <button
         type="button"
@@ -101,7 +121,7 @@ export function MediaFilters({
       </button>
 
       {/* Sort dropdown */}
-      <div className="ml-auto w-[132px]">
+      <div className="w-[132px] sm:ml-auto">
         <Select
           aria-label="排序方式"
           value={sort}

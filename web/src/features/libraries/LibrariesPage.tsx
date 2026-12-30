@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { FolderTree, Plus } from 'lucide-react';
-import { api, getErrorMessage } from '../../lib/api-client';
+import { ApiError, api, getErrorMessage } from '../../lib/api-client';
 import type {
   LibraryCreateRequest,
   LibraryItem,
@@ -10,6 +10,8 @@ import type {
   MountItem,
   MountUpdateRequest,
   ScanTaskItem,
+  ScrapeTaskItem,
+  ScrapeTaskListResponse,
 } from '../../types/admin';
 import { PageHeader } from '../../components/layout/PageHeader';
 import { Button } from '../../components/ui/Button';
@@ -37,8 +39,18 @@ export function LibrariesPage() {
 
   const [triggeringMountId, setTriggeringMountId] = useState<string | null>(null);
   const [scanningLibraryId, setScanningLibraryId] = useState<string | null>(null);
+  const [scrapingLibraryId, setScrapingLibraryId] = useState<string | null>(null);
 
   const prevActiveIdsRef = useRef<Set<string>>(new Set());
+  const prevActiveScrapeIdsRef = useRef<Set<string>>(new Set());
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const {
     data: librariesData,
@@ -65,6 +77,28 @@ export function LibrariesPage() {
       return hasActive ? 1500 : false;
     },
   });
+
+  const { data: scrapeTasksData, dataUpdatedAt: scrapeTasksUpdatedAt } = useQuery({
+    queryKey: ['scrape-tasks'],
+    queryFn: () => api.scrapeTasks.list({ active_only: true }),
+    refetchInterval: (query) => {
+      const items = query.state.data?.items ?? [];
+      const hasActive = items.some((t) => t.status === 'pending' || t.status === 'running');
+      return hasActive ? 1500 : false;
+    },
+  });
+
+  const activeScrapeTaskByLibraryId = useMemo(() => {
+    const map = new Map<string, ScrapeTaskItem>();
+    for (const task of scrapeTasksData?.items ?? []) {
+      if (task.status === 'pending' || task.status === 'running') {
+        if (!map.has(task.library_id)) {
+          map.set(task.library_id, task);
+        }
+      }
+    }
+    return map;
+  }, [scrapeTasksData?.items]);
 
   const latestTaskByMountId = useMemo(() => {
     const map = new Map<string, ScanTaskItem>();
@@ -117,10 +151,68 @@ export function LibrariesPage() {
       void queryClient.invalidateQueries({ queryKey: ['libraries'] });
       void queryClient.invalidateQueries({ queryKey: ['media'] });
       void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      void queryClient.invalidateQueries({ queryKey: ['scrape-tasks'] });
     }
 
     prevActiveIdsRef.current = currentActive;
   }, [scanTasksData?.items, queryClient, toast]);
+
+  // Detect active -> terminal transitions for batch scrape tasks
+  useEffect(() => {
+    const tasks = scrapeTasksData?.items ?? [];
+    const currentActive = new Set<string>();
+    for (const task of tasks) {
+      if (task.status === 'pending' || task.status === 'running') {
+        currentActive.add(task.id);
+      }
+    }
+
+    const finishedIds: string[] = [];
+    for (const prevId of prevActiveScrapeIdsRef.current) {
+      if (!currentActive.has(prevId)) {
+        finishedIds.push(prevId);
+      }
+    }
+
+    prevActiveScrapeIdsRef.current = currentActive;
+
+    if (finishedIds.length === 0) return;
+
+    void (async () => {
+      const results = await Promise.all(
+        finishedIds.map((id) => api.scrapeTasks.get(id).catch(() => null)),
+      );
+      if (!mountedRef.current) return;
+
+      for (const task of results) {
+        if (!task) continue;
+        const libName = task.library_name ?? '媒体库';
+        if (task.status === 'succeeded') {
+          if (task.failed_items > 0) {
+            toast.warning(
+              `「${libName}」刮削完成`,
+              `成功 ${task.succeeded_items} 项，失败 ${task.failed_items} 项（前往「片库检视」筛选失败项可手动纠偏）`,
+            );
+          } else {
+            toast.success(
+              `「${libName}」元数据刮削完成`,
+              `成功 ${task.succeeded_items} 项，跳过锁定 ${task.skipped_locked_items} 项`,
+            );
+          }
+        } else if (task.status === 'failed') {
+          toast.error(
+            `「${libName}」批量刮削失败`,
+            task.error_message ?? '请检查 TMDB 配置与网络连通性',
+          );
+        }
+      }
+
+      void queryClient.invalidateQueries({ queryKey: ['libraries'] });
+      void queryClient.invalidateQueries({ queryKey: ['media'] });
+      void queryClient.invalidateQueries({ queryKey: ['media-detail'] });
+      void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+    })();
+  }, [scrapeTasksData?.items, scrapeTasksUpdatedAt, queryClient, toast]);
 
   const invalidateAll = () => {
     void queryClient.invalidateQueries({ queryKey: ['libraries'] });
@@ -252,6 +344,64 @@ export function LibrariesPage() {
     }
   };
 
+  const handleScrapeLibrary = async (library: LibraryItem) => {
+    setScrapingLibraryId(library.id);
+    try {
+      const task = await api.libraries.triggerScrape(library.id);
+      if (task.status === 'pending' || task.status === 'running') {
+        prevActiveScrapeIdsRef.current.add(task.id);
+        queryClient.setQueryData<ScrapeTaskListResponse>(['scrape-tasks'], (old) => {
+          const existing = old?.items ?? [];
+          if (existing.some((t) => t.id === task.id)) {
+            return {
+              items: existing.map((t) => (t.id === task.id ? task : t)),
+            };
+          }
+          return { items: [task, ...existing] };
+        });
+        toast.info(
+          `已启动「${library.name}」批量刮削`,
+          task.total_items > 0
+            ? `待处理 ${task.total_items} 个未锁定条目`
+            : '正在后台统计并刮削未锁定条目...',
+        );
+        await queryClient.invalidateQueries({ queryKey: ['scrape-tasks'] });
+      } else if (task.status === 'succeeded') {
+        if (task.failed_items > 0) {
+          toast.warning(
+            `「${library.name}」刮削完成`,
+            `成功 ${task.succeeded_items} 项，失败 ${task.failed_items} 项（前往「片库检视」筛选失败项可手动纠偏）`,
+          );
+        } else {
+          toast.success(
+            `「${library.name}」元数据刮削完成`,
+            `成功 ${task.succeeded_items} 项，跳过锁定 ${task.skipped_locked_items} 项`,
+          );
+        }
+        void queryClient.invalidateQueries({ queryKey: ['libraries'] });
+        void queryClient.invalidateQueries({ queryKey: ['media'] });
+        void queryClient.invalidateQueries({ queryKey: ['media-detail'] });
+        void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
+      } else if (task.status === 'failed') {
+        toast.error(
+          `「${library.name}」批量刮削失败`,
+          task.error_message ?? '请检查 TMDB 配置与网络连通性',
+        );
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 400) {
+        toast.warning('尚未启用 TMDB 刮削，请先前往「系统设置」完成配置', err.detail);
+      } else {
+        if (err instanceof ApiError && err.status === 409) {
+          void queryClient.invalidateQueries({ queryKey: ['scrape-tasks'] });
+        }
+        toast.error('触发批量刮削失败', getErrorMessage(err));
+      }
+    } finally {
+      setScrapingLibraryId(null);
+    }
+  };
+
   const libraries = librariesData?.items ?? [];
   const drives = drivesData?.items ?? [];
 
@@ -306,10 +456,13 @@ export function LibrariesPage() {
               key={library.id}
               library={library}
               activeTaskByMountId={latestTaskByMountId}
+              activeScrapeTask={activeScrapeTaskByLibraryId.get(library.id) ?? null}
               triggeringMountId={triggeringMountId}
               scanningLibraryId={scanningLibraryId}
+              scrapingLibraryId={scrapingLibraryId}
               onAddMount={() => setPickerLibrary(library)}
               onScanLibrary={() => void handleScanLibrary(library)}
+              onScrapeLibrary={() => void handleScrapeLibrary(library)}
               onEditLibrary={() => {
                 setEditingLibrary(library);
                 setLibModalOpen(true);

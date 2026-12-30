@@ -59,6 +59,35 @@ def _parse_json_str_list(raw: str | None) -> list[str]:
     return [str(x) for x in parsed if x is not None]
 
 
+def _parse_people_list(raw: str | None, *, limit: int = 15) -> list[dict[str, str]]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    people: list[dict[str, str]] = []
+    for entry in parsed:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("Name") or "").strip()
+        ptype = str(entry.get("Type") or "Actor").strip() or "Actor"
+        if not name:
+            continue
+        item: dict[str, str] = {"Name": name, "Type": ptype}
+        role = entry.get("Role")
+        if role is not None:
+            role_str = str(role).strip()
+            if role_str:
+                item["Role"] = role_str
+        people.append(item)
+        if len(people) >= limit:
+            break
+    return people
+
+
 def _normalize_container(container: str | None) -> str:
     value = (container or "mkv").strip().lower().lstrip(".")
     return value or "mkv"
@@ -392,6 +421,10 @@ def map_base_item_dto(
         dto["CommunityRating"] = float(item.community_rating)
     if item.official_rating:
         dto["OfficialRating"] = item.official_rating
+
+    people = _parse_people_list(item.people_json, limit=15)
+    if people:
+        dto["People"] = people
 
     provider_ids: dict[str, str] = {}
     if item.tmdb_id is not None:

@@ -1,5 +1,5 @@
-import { Clapperboard, FolderPlus, Pencil, ScanSearch, Trash2, Tv } from 'lucide-react';
-import type { LibraryItem, MountItem, ScanTaskItem } from '../../types/admin';
+import { Clapperboard, FolderPlus, Pencil, ScanSearch, Sparkles, Trash2, Tv } from 'lucide-react';
+import type { LibraryItem, MountItem, ScanTaskItem, ScrapeTaskItem } from '../../types/admin';
 import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
@@ -15,10 +15,13 @@ import { MountRow } from './MountRow';
 interface LibraryCardProps {
   library: LibraryItem;
   activeTaskByMountId: Map<string, ScanTaskItem>;
+  activeScrapeTask: ScrapeTaskItem | null;
   triggeringMountId: string | null;
   scanningLibraryId: string | null;
+  scrapingLibraryId: string | null;
   onAddMount: () => void;
   onScanLibrary: () => void;
+  onScrapeLibrary: () => void;
   onEditLibrary: () => void;
   onDeleteLibrary: () => void;
   onScanMount: (mount: MountItem) => void;
@@ -29,10 +32,13 @@ interface LibraryCardProps {
 export function LibraryCard({
   library,
   activeTaskByMountId,
+  activeScrapeTask,
   triggeringMountId,
   scanningLibraryId,
+  scrapingLibraryId,
   onAddMount,
   onScanLibrary,
+  onScrapeLibrary,
   onEditLibrary,
   onDeleteLibrary,
   onScanMount,
@@ -46,6 +52,18 @@ export function LibraryCard({
     return task?.status === 'pending' || task?.status === 'running';
   });
   const libraryBusy = scanningLibraryId === library.id || anyMountRunning;
+  const isScrapeActive =
+    activeScrapeTask?.status === 'pending' || activeScrapeTask?.status === 'running';
+  const libraryScraping = scrapingLibraryId === library.id || isScrapeActive;
+  const scrapePct =
+    activeScrapeTask && activeScrapeTask.total_items > 0
+      ? Math.min(
+          100,
+          Math.round(
+            (activeScrapeTask.processed_items / activeScrapeTask.total_items) * 100,
+          ),
+        )
+      : 0;
 
   return (
     <Card className="overflow-hidden">
@@ -91,6 +109,16 @@ export function LibraryCard({
             扫描此库
           </Button>
           <Button
+            variant="secondary"
+            size="sm"
+            loading={libraryScraping}
+            disabled={library.item_count === 0}
+            icon={<Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} />}
+            onClick={onScrapeLibrary}
+          >
+            {libraryScraping ? '刮削中...' : '刮削元数据'}
+          </Button>
+          <Button
             variant="ghost"
             size="icon-sm"
             title="编辑媒体库"
@@ -111,6 +139,43 @@ export function LibraryCard({
           </Button>
         </div>
       </div>
+
+      {/* Inline batch scrape progress banner */}
+      {activeScrapeTask && isScrapeActive && (
+        <div
+          aria-live="polite"
+          className="border-b border-border-subtle bg-accent-soft/40 px-5 py-2.5"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
+            <div className="flex min-w-0 items-center gap-2">
+              <Sparkles className="h-3.5 w-3.5 shrink-0 text-accent-text" strokeWidth={1.75} />
+              <span className="font-medium text-ink-primary">
+                正在批量刮削未锁定条目...
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 font-mono text-[11.5px] text-ink-secondary tabular-nums">
+              <span>
+                已处理 {activeScrapeTask.processed_items} / {activeScrapeTask.total_items} · 成功{' '}
+                {activeScrapeTask.succeeded_items} · 跳过锁定{' '}
+                {activeScrapeTask.skipped_locked_items} · 失败 {activeScrapeTask.failed_items}
+              </span>
+              {activeScrapeTask.total_items > 0 && (
+                <span className="font-semibold text-accent-text">{scrapePct}%</span>
+              )}
+            </div>
+          </div>
+          <div className="relative mt-2 h-[2px] w-full overflow-hidden rounded-full bg-border-default">
+            {activeScrapeTask.total_items > 0 ? (
+              <div
+                className="h-full rounded-full bg-accent transition-[width] duration-300"
+                style={{ width: `${scrapePct}%` }}
+              />
+            ) : (
+              <div className="animate-indeterminate absolute inset-y-0 w-1/3 rounded-full bg-accent" />
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Mounts */}
       {library.mounts.length === 0 ? (
