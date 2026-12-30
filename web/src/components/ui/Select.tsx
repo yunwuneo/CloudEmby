@@ -1,6 +1,8 @@
-import { forwardRef, type SelectHTMLAttributes } from 'react';
+import { forwardRef, useId, type SelectHTMLAttributes } from 'react';
 import { ChevronDown } from 'lucide-react';
 import { cn } from '../../lib/cn';
+
+export type SelectSize = 'sm' | 'md';
 
 export interface SelectOption {
   value: string;
@@ -8,19 +10,21 @@ export interface SelectOption {
   disabled?: boolean;
 }
 
-export interface SelectProps extends SelectHTMLAttributes<HTMLSelectElement> {
+export interface SelectProps extends Omit<SelectHTMLAttributes<HTMLSelectElement>, 'size'> {
   label?: string;
   hint?: string;
   error?: string;
+  size?: SelectSize;
   options: SelectOption[];
   containerClassName?: string;
 }
 
 export const Select = forwardRef<HTMLSelectElement, SelectProps>(function Select(
-  { label, hint, error, options, className, containerClassName, id, ...props },
+  { label, hint, error, size = 'md', options, className, containerClassName, id, ...props },
   ref,
 ) {
-  const selectId = id ?? (label ? `select-${label.replace(/\s+/g, '-')}` : undefined);
+  const reactId = useId();
+  const selectId = id ?? reactId;
 
   return (
     <div className={cn('space-y-1.5', containerClassName)}>
@@ -35,8 +39,12 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(function Select
           id={selectId}
           aria-invalid={error ? true : undefined}
           className={cn(
-            'h-[36px] w-full appearance-none rounded-md border bg-surface-subtle pl-3 pr-8 text-[13px] text-ink-primary transition-colors duration-150',
-            'focus:border-accent-border hover:border-border-strong disabled:opacity-60',
+            'w-full appearance-none rounded-md border bg-surface-subtle text-ink-primary transition-colors duration-150',
+            size === 'sm'
+              ? 'h-[30px] pl-2.5 pr-7 text-[12.5px]'
+              : 'h-[34px] pl-3 pr-8 text-[13px]',
+            'focus:border-border-strong focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-0',
+            'hover:border-border-strong disabled:opacity-55',
             error ? 'border-status-danger-border' : 'border-border-default',
             className,
           )}
@@ -54,15 +62,18 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(function Select
           ))}
         </select>
         <ChevronDown
-          className="pointer-events-none absolute right-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted"
-          strokeWidth={1.75}
+          className={cn(
+            'pointer-events-none absolute top-1/2 -translate-y-1/2 text-ink-muted',
+            size === 'sm' ? 'right-2 h-3.5 w-3.5' : 'right-2.5 h-4 w-4',
+          )}
+          strokeWidth={1.65}
           aria-hidden="true"
         />
       </div>
       {error ? (
         <p className="text-[12px] text-status-danger-text">{error}</p>
       ) : hint ? (
-        <p className="text-[12px] text-ink-muted">{hint}</p>
+        <p className="text-[12px] text-ink-muted leading-snug">{hint}</p>
       ) : null}
     </div>
   );

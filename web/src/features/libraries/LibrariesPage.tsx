@@ -1,31 +1,38 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { FolderTree, Plus } from 'lucide-react';
+import { Film, FolderClosed, Plus, Tv } from 'lucide-react';
 import { ApiError, api, getErrorMessage } from '../../lib/api-client';
+import { cn } from '../../lib/cn';
 import type {
   LibraryCreateRequest,
   LibraryItem,
+  LibraryListResponse,
   LibraryUpdateRequest,
   MountCreateRequest,
   MountItem,
   MountUpdateRequest,
+  ScanMode,
   ScanTaskItem,
   ScrapeTaskItem,
   ScrapeTaskListResponse,
 } from '../../types/admin';
-import { PageHeader } from '../../components/layout/PageHeader';
+import { ViewHeader } from '../../components/layout/ViewHeader';
 import { Button } from '../../components/ui/Button';
 import { ConfirmDialog } from '../../components/ui/ConfirmDialog';
 import { EmptyState } from '../../components/ui/EmptyState';
 import { QueryErrorState } from '../../components/ui/QueryErrorState';
 import { Skeleton } from '../../components/ui/Skeleton';
+import { StatusDot } from '../../components/ui/StatusDot';
 import { useToast } from '../../components/ui/Toast';
-import { LibraryCard } from './LibraryCard';
+import { LibraryDetailPane } from './LibraryDetailPane';
 import { LibraryFormModal } from './LibraryFormModal';
+import { LibraryListPane, isLibraryActive } from './LibraryListPane';
 import { MountSettingsModal } from './MountSettingsModal';
 import { RemoteDirectoryPickerModal } from './RemoteDirectoryPickerModal';
 
 export function LibrariesPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
   const queryClient = useQueryClient();
   const toast = useToast();
 
@@ -37,9 +44,9 @@ export function LibrariesPage() {
   const [editingMountSettings, setEditingMountSettings] = useState<MountItem | null>(null);
   const [unbindingMount, setUnbindingMount] = useState<MountItem | null>(null);
 
-  const [triggeringMountId, setTriggeringMountId] = useState<string | null>(null);
-  const [scanningLibraryId, setScanningLibraryId] = useState<string | null>(null);
-  const [scrapingLibraryId, setScrapingLibraryId] = useState<string | null>(null);
+  const [triggeringMountIds, setTriggeringMountIds] = useState<Set<string>>(() => new Set());
+  const [scanningLibraryIds, setScanningLibraryIds] = useState<Set<string>>(() => new Set());
+  const [scrapingLibraryIds, setScrapingLibraryIds] = useState<Set<string>>(() => new Set());
 
   const prevActiveIdsRef = useRef<Set<string>>(new Set());
   const prevActiveScrapeIdsRef = useRef<Set<string>>(new Set());
@@ -88,6 +95,30 @@ export function LibrariesPage() {
     },
   });
 
+  const libraries = librariesData?.items ?? [];
+  const drives = drivesData?.items ?? [];
+
+  const requestedId = searchParams.get('id');
+  const selectedLibrary = useMemo(() => {
+    if (libraries.length === 0) return null;
+    if (requestedId) {
+      const match = libraries.find((lib) => lib.id === requestedId);
+      if (match) return match;
+    }
+    return libraries[0];
+  }, [libraries, requestedId]);
+
+  const selectLibrary = (id: string) => {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set('id', id);
+        return next;
+      },
+      { replace: true },
+    );
+  };
+
   const activeScrapeTaskByLibraryId = useMemo(() => {
     const map = new Map<string, ScrapeTaskItem>();
     for (const task of scrapeTasksData?.items ?? []) {
@@ -104,15 +135,14 @@ export function LibrariesPage() {
     const map = new Map<string, ScanTaskItem>();
     for (const task of scanTasksData?.items ?? []) {
       if (!task.library_mount_id) continue;
-      const existing = map.get(task.library_mount_id);
-      if (!existing) {
+      if (!map.has(task.library_mount_id)) {
         map.set(task.library_mount_id, task);
       }
     }
     return map;
   }, [scanTasksData?.items]);
 
-  // Detect active -> terminal transitions and notify + refresh related queries
+  // Detect active -> terminal scan transitions
   useEffect(() => {
     const tasks = scanTasksData?.items ?? [];
     const currentActive = new Set<string>();
@@ -134,13 +164,13 @@ export function LibrariesPage() {
             const skipPart =
               finished.skipped_dirs > 0 ? ` · 跳过 ${finished.skipped_dirs} 目录` : '';
             toast.success(
-              `「${finished.library_name ?? '已移除媒体库'} ${finished.mount_path ?? ''}」扫描完成`,
-              `新增 ${finished.added_files} 个文件 · 更新 ${finished.updated_files} 个${skipPart}`,
+              `「${finished.library_name ?? '媒体库'}」同步完成`,
+              `新增 ${finished.added_files} · 更新 ${finished.updated_files}${skipPart}`,
             );
           } else if (finished.status === 'failed') {
             toast.error(
-              `「${finished.library_name ?? '已移除媒体库'} ${finished.mount_path ?? ''}」扫描失败`,
-              finished.error_message ?? '请展开错误详情排查',
+              `「${finished.library_name ?? '媒体库'}」同步失败`,
+              finished.error_message ?? '可展开目录行查看失败原因',
             );
           }
         }
@@ -157,7 +187,7 @@ export function LibrariesPage() {
     prevActiveIdsRef.current = currentActive;
   }, [scanTasksData?.items, queryClient, toast]);
 
-  // Detect active -> terminal transitions for batch scrape tasks
+  // Detect active -> terminal scrape transitions
   useEffect(() => {
     const tasks = scrapeTasksData?.items ?? [];
     const currentActive = new Set<string>();
@@ -190,19 +220,19 @@ export function LibrariesPage() {
         if (task.status === 'succeeded') {
           if (task.failed_items > 0) {
             toast.warning(
-              `「${libName}」刮削完成`,
-              `成功 ${task.succeeded_items} 项，失败 ${task.failed_items} 项（前往「片库检视」筛选失败项可手动纠偏）`,
+              `「${libName}」识别完成`,
+              `成功 ${task.succeeded_items} 项，失败 ${task.failed_items} 项（前往「片库」筛选失败项可手动匹配）`,
             );
           } else {
             toast.success(
-              `「${libName}」元数据刮削完成`,
+              `「${libName}」元数据识别完成`,
               `成功 ${task.succeeded_items} 项，跳过锁定 ${task.skipped_locked_items} 项`,
             );
           }
         } else if (task.status === 'failed') {
           toast.error(
-            `「${libName}」批量刮削失败`,
-            task.error_message ?? '请检查 TMDB 配置与网络连通性',
+            `「${libName}」元数据识别失败`,
+            task.error_message ?? '请检查设置中的 TMDB 配置与网络连通性',
           );
         }
       }
@@ -236,6 +266,9 @@ export function LibrariesPage() {
     onSuccess: (saved, vars) => {
       setLibModalOpen(false);
       setEditingLibrary(null);
+      if (!vars.libraryId) {
+        selectLibrary(saved.id);
+      }
       invalidateAll();
       toast.success(vars.libraryId ? '媒体库已更新' : '媒体库已创建', saved.name);
     },
@@ -246,9 +279,22 @@ export function LibrariesPage() {
 
   const deleteLibraryMutation = useMutation({
     mutationFn: (id: string) => api.libraries.delete(id),
-    onSuccess: () => {
+    onSuccess: (_, deletedId) => {
       const name = deletingLibrary?.name ?? '';
       setDeletingLibrary(null);
+      queryClient.setQueryData<LibraryListResponse>(['libraries'], (old) =>
+        old ? { ...old, items: old.items.filter((lib) => lib.id !== deletedId) } : old,
+      );
+      if (requestedId === deletedId) {
+        setSearchParams(
+          (prev) => {
+            const next = new URLSearchParams(prev);
+            next.delete('id');
+            return next;
+          },
+          { replace: true },
+        );
+      }
       invalidateAll();
       toast.success('媒体库已删除', name);
     },
@@ -269,10 +315,10 @@ export function LibrariesPage() {
       setPickerLibrary(null);
       invalidateAll();
       void queryClient.invalidateQueries({ queryKey: ['drives'] });
-      toast.success('目录挂载成功', `${mount.drive_name}: ${mount.root_path}`);
+      toast.success('已添加目录', `${mount.drive_name} · ${mount.root_path}`);
     },
     onError: (err) => {
-      toast.error('挂载目录失败', getErrorMessage(err));
+      toast.error('添加目录失败', getErrorMessage(err));
     },
   });
 
@@ -287,10 +333,10 @@ export function LibrariesPage() {
     onSuccess: (mount) => {
       setEditingMountSettings(null);
       invalidateAll();
-      toast.success('挂载策略已更新', `${mount.drive_name}: ${mount.root_path}`);
+      toast.success('扫描策略已更新', mount.root_path);
     },
     onError: (err) => {
-      toast.error('更新挂载策略失败', getErrorMessage(err));
+      toast.error('更新扫描策略失败', getErrorMessage(err));
     },
   });
 
@@ -301,53 +347,90 @@ export function LibrariesPage() {
       setUnbindingMount(null);
       invalidateAll();
       void queryClient.invalidateQueries({ queryKey: ['drives'] });
-      toast.success('已解绑远端目录', path);
+      toast.success('已移除目录', path);
     },
     onError: (err) => {
-      toast.error('解绑失败', getErrorMessage(err));
+      toast.error('移除目录失败', getErrorMessage(err));
     },
   });
 
-  const handleScanMount = async (mount: MountItem) => {
-    setTriggeringMountId(mount.id);
+  const handleScanMount = async (mount: MountItem, scanMode?: ScanMode) => {
+    setTriggeringMountIds((prev) => {
+      const next = new Set(prev);
+      next.add(mount.id);
+      return next;
+    });
     try {
-      const task = await api.libraries.triggerMountScan(mount.id);
+      const task = await api.libraries.triggerMountScan(
+        mount.id,
+        scanMode ? { scan_mode: scanMode } : undefined,
+      );
       prevActiveIdsRef.current.add(task.id);
-      toast.info('已启动扫描任务', `${mount.drive_name}: ${mount.root_path}`);
+      toast.info(
+        scanMode === 'full' ? '已启动全量扫描' : '已启动扫描',
+        `${mount.drive_name} · ${mount.root_path}`,
+      );
       await queryClient.invalidateQueries({ queryKey: ['scan-tasks'] });
       await queryClient.invalidateQueries({ queryKey: ['libraries'] });
     } catch (err) {
       toast.error('启动扫描失败', getErrorMessage(err));
     } finally {
-      setTriggeringMountId(null);
+      setTriggeringMountIds((prev) => {
+        const next = new Set(prev);
+        next.delete(mount.id);
+        return next;
+      });
     }
   };
 
-  const handleScanLibrary = async (library: LibraryItem) => {
-    setScanningLibraryId(library.id);
+  const handleScanLibrary = async (library: LibraryItem, scanMode?: ScanMode) => {
+    setScanningLibraryIds((prev) => {
+      const next = new Set(prev);
+      next.add(library.id);
+      return next;
+    });
     try {
-      const res = await api.libraries.triggerLibraryScan(library.id);
+      const res = await api.libraries.triggerLibraryScan(
+        library.id,
+        scanMode ? { scan_mode: scanMode } : undefined,
+      );
       for (const task of res.tasks) {
         prevActiveIdsRef.current.add(task.id);
       }
       if (res.tasks.length === 0) {
-        toast.warning('没有可扫描的挂载（可能网盘已停用或正在扫描中）');
+        toast.warning('没有可扫描的目录（网盘可能已停用或正在同步中）');
       } else {
-        toast.info(`已触发「${library.name}」整库扫描`, `共提交 ${res.tasks.length} 个任务`);
+        toast.info(
+          scanMode === 'full'
+            ? `已启动「${library.name}」全量扫描`
+            : `已启动「${library.name}」扫描`,
+          `共 ${res.tasks.length} 个目录任务`,
+        );
       }
       await queryClient.invalidateQueries({ queryKey: ['scan-tasks'] });
       await queryClient.invalidateQueries({ queryKey: ['libraries'] });
     } catch (err) {
-      toast.error('触发整库扫描失败', getErrorMessage(err));
+      toast.error('启动扫描失败', getErrorMessage(err));
     } finally {
-      setScanningLibraryId(null);
+      setScanningLibraryIds((prev) => {
+        const next = new Set(prev);
+        next.delete(library.id);
+        return next;
+      });
     }
   };
 
-  const handleScrapeLibrary = async (library: LibraryItem) => {
-    setScrapingLibraryId(library.id);
+  const handleScrapeLibrary = async (library: LibraryItem, force = false) => {
+    setScrapingLibraryIds((prev) => {
+      const next = new Set(prev);
+      next.add(library.id);
+      return next;
+    });
     try {
-      const task = await api.libraries.triggerScrape(library.id);
+      const task = await api.libraries.triggerScrape(
+        library.id,
+        force ? { force: true } : undefined,
+      );
       if (task.status === 'pending' || task.status === 'running') {
         prevActiveScrapeIdsRef.current.add(task.id);
         queryClient.setQueryData<ScrapeTaskListResponse>(['scrape-tasks'], (old) => {
@@ -360,21 +443,19 @@ export function LibrariesPage() {
           return { items: [task, ...existing] };
         });
         toast.info(
-          `已启动「${library.name}」批量刮削`,
-          task.total_items > 0
-            ? `待处理 ${task.total_items} 个未锁定条目`
-            : '正在后台统计并刮削未锁定条目...',
+          force ? `已启动「${library.name}」强制重新识别` : `已启动「${library.name}」元数据识别`,
+          task.total_items > 0 ? `待处理 ${task.total_items} 项` : '正在后台准备任务…',
         );
         await queryClient.invalidateQueries({ queryKey: ['scrape-tasks'] });
       } else if (task.status === 'succeeded') {
         if (task.failed_items > 0) {
           toast.warning(
-            `「${library.name}」刮削完成`,
-            `成功 ${task.succeeded_items} 项，失败 ${task.failed_items} 项（前往「片库检视」筛选失败项可手动纠偏）`,
+            `「${library.name}」识别完成`,
+            `成功 ${task.succeeded_items} 项，失败 ${task.failed_items} 项（前往「片库」筛选失败项可手动匹配）`,
           );
         } else {
           toast.success(
-            `「${library.name}」元数据刮削完成`,
+            `「${library.name}」元数据识别完成`,
             `成功 ${task.succeeded_items} 项，跳过锁定 ${task.skipped_locked_items} 项`,
           );
         }
@@ -384,40 +465,44 @@ export function LibrariesPage() {
         void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
       } else if (task.status === 'failed') {
         toast.error(
-          `「${library.name}」批量刮削失败`,
-          task.error_message ?? '请检查 TMDB 配置与网络连通性',
+          `「${library.name}」元数据识别失败`,
+          task.error_message ?? '请检查设置中的 TMDB 配置与网络连通性',
         );
       }
     } catch (err) {
       if (err instanceof ApiError && err.status === 400) {
-        toast.warning('尚未启用 TMDB 刮削，请先前往「系统设置」完成配置', err.detail);
+        toast.warning('尚未启用 TMDB，请先前往「设置」完成配置', err.detail);
       } else {
         if (err instanceof ApiError && err.status === 409) {
           void queryClient.invalidateQueries({ queryKey: ['scrape-tasks'] });
         }
-        toast.error('触发批量刮削失败', getErrorMessage(err));
+        toast.error('启动识别失败', getErrorMessage(err));
       }
     } finally {
-      setScrapingLibraryId(null);
+      setScrapingLibraryIds((prev) => {
+        const next = new Set(prev);
+        next.delete(library.id);
+        return next;
+      });
     }
   };
 
-  const libraries = librariesData?.items ?? [];
-  const drives = drivesData?.items ?? [];
+  const openCreateModal = () => {
+    setEditingLibrary(null);
+    setLibModalOpen(true);
+  };
 
   return (
-    <div className="space-y-5">
-      <PageHeader
-        title="媒体库与目录挂载"
-        description="定义 Emby 媒体库视图，将多个网盘远端目录聚合挂载并触发增量扫描。"
+    <div className="flex h-full min-h-0 flex-col overflow-hidden">
+      <ViewHeader
+        title="媒体库"
+        count={!isLoading && !isError ? libraries.length : undefined}
         actions={
           <Button
             variant="primary"
-            icon={<Plus className="h-4 w-4" strokeWidth={2} />}
-            onClick={() => {
-              setEditingLibrary(null);
-              setLibModalOpen(true);
-            }}
+            size="sm"
+            icon={<Plus className="h-3.5 w-3.5" strokeWidth={1.65} />}
+            onClick={openCreateModal}
           >
             新建媒体库
           </Button>
@@ -425,55 +510,113 @@ export function LibrariesPage() {
       />
 
       {isLoading ? (
-        <div className="space-y-4">
-          <Skeleton className="h-[180px] rounded-xl" />
-          <Skeleton className="h-[180px] rounded-xl" />
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          <div className="hidden w-[248px] shrink-0 space-y-2 border-r border-border-subtle p-3 md:block">
+            <Skeleton className="h-12 w-full" />
+            <Skeleton className="h-12 w-full" />
+            <Skeleton className="h-12 w-full" />
+          </div>
+          <div className="flex-1 space-y-3 p-6">
+            <Skeleton className="h-8 w-48" />
+            <Skeleton className="h-14 w-full" />
+            <Skeleton className="h-14 w-full" />
+          </div>
         </div>
       ) : isError ? (
-        <QueryErrorState error={error} onRetry={() => void refetch()} title="加载媒体库失败" />
-      ) : libraries.length === 0 ? (
-        <EmptyState
-          icon={<FolderTree className="h-6 w-6" strokeWidth={1.6} />}
-          title="尚未创建媒体库"
-          description="创建电影或剧集媒体库后，可通过可视化目录选择器挂载网盘路径并自动扫描入库。"
-          action={
-            <Button
-              variant="primary"
-              icon={<Plus className="h-4 w-4" />}
-              onClick={() => {
-                setEditingLibrary(null);
-                setLibModalOpen(true);
-              }}
-            >
-              创建首个媒体库
-            </Button>
-          }
-        />
-      ) : (
-        <div className="space-y-4">
-          {libraries.map((library) => (
-            <LibraryCard
-              key={library.id}
-              library={library}
-              activeTaskByMountId={latestTaskByMountId}
-              activeScrapeTask={activeScrapeTaskByLibraryId.get(library.id) ?? null}
-              triggeringMountId={triggeringMountId}
-              scanningLibraryId={scanningLibraryId}
-              scrapingLibraryId={scrapingLibraryId}
-              onAddMount={() => setPickerLibrary(library)}
-              onScanLibrary={() => void handleScanLibrary(library)}
-              onScrapeLibrary={() => void handleScrapeLibrary(library)}
-              onEditLibrary={() => {
-                setEditingLibrary(library);
-                setLibModalOpen(true);
-              }}
-              onDeleteLibrary={() => setDeletingLibrary(library)}
-              onScanMount={(mount) => void handleScanMount(mount)}
-              onEditMountSettings={(mount) => setEditingMountSettings(mount)}
-              onUnbindMount={(mount) => setUnbindingMount(mount)}
-            />
-          ))}
+        <div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto">
+          <QueryErrorState error={error} onRetry={() => void refetch()} title="加载媒体库失败" />
         </div>
+      ) : libraries.length === 0 ? (
+        <div className="flex min-h-0 flex-1 items-center justify-center overflow-y-auto">
+          <EmptyState
+            icon={<FolderClosed className="h-6 w-6" strokeWidth={1.65} />}
+            title="还没有媒体库"
+            description="创建电影或剧集媒体库后，添加网盘目录即可自动同步。"
+            action={
+              <Button
+                variant="secondary"
+                size="sm"
+                icon={<Plus className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                onClick={openCreateModal}
+              >
+                新建媒体库
+              </Button>
+            }
+          />
+        </div>
+      ) : (
+        <>
+          {/* Mobile horizontal library selector strip */}
+          <nav
+            aria-label="切换媒体库"
+            className="flex h-[42px] shrink-0 items-center gap-1.5 overflow-x-auto border-b border-border-subtle px-4 md:hidden"
+          >
+            {libraries.map((library) => {
+              const selected = library.id === selectedLibrary?.id;
+              const active = isLibraryActive(
+                library,
+                latestTaskByMountId,
+                activeScrapeTaskByLibraryId,
+              );
+              const Icon = library.collection_type === 'movies' ? Film : Tv;
+
+              return (
+                <button
+                  key={library.id}
+                  type="button"
+                  aria-current={selected ? 'true' : undefined}
+                  onClick={() => selectLibrary(library.id)}
+                  className={cn(
+                    'inline-flex h-[28px] shrink-0 items-center gap-1.5 rounded-md px-2.5 text-[12.5px] whitespace-nowrap transition-colors',
+                    selected
+                      ? 'bg-surface-active font-medium text-ink-primary'
+                      : 'text-ink-secondary hover:bg-surface-hover hover:text-ink-primary',
+                  )}
+                >
+                  <Icon
+                    className={cn('h-3.5 w-3.5 shrink-0', selected ? 'text-accent-text' : 'text-ink-muted')}
+                    strokeWidth={1.65}
+                    aria-hidden="true"
+                  />
+                  <span>{library.name}</span>
+                  {active && <StatusDot tone="accent" pulse />}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Desktop Master-Detail split workbench */}
+          <div className="flex min-h-0 flex-1 overflow-hidden">
+            <LibraryListPane
+              libraries={libraries}
+              selectedLibraryId={selectedLibrary?.id ?? null}
+              latestTaskByMountId={latestTaskByMountId}
+              activeScrapeTaskByLibraryId={activeScrapeTaskByLibraryId}
+              onSelect={selectLibrary}
+            />
+            {selectedLibrary && (
+              <LibraryDetailPane
+                library={selectedLibrary}
+                latestTaskByMountId={latestTaskByMountId}
+                activeScrapeTask={activeScrapeTaskByLibraryId.get(selectedLibrary.id) ?? null}
+                triggeringMountIds={triggeringMountIds}
+                scanningLibraryIds={scanningLibraryIds}
+                scrapingLibraryIds={scrapingLibraryIds}
+                onAddMount={() => setPickerLibrary(selectedLibrary)}
+                onScanLibrary={(scanMode) => void handleScanLibrary(selectedLibrary, scanMode)}
+                onScrapeLibrary={(force) => void handleScrapeLibrary(selectedLibrary, force)}
+                onEditLibrary={() => {
+                  setEditingLibrary(selectedLibrary);
+                  setLibModalOpen(true);
+                }}
+                onDeleteLibrary={() => setDeletingLibrary(selectedLibrary)}
+                onScanMount={(mount, scanMode) => void handleScanMount(mount, scanMode)}
+                onEditMountSettings={(mount) => setEditingMountSettings(mount)}
+                onUnbindMount={(mount) => setUnbindingMount(mount)}
+              />
+            )}
+          </div>
+        </>
       )}
 
       <LibraryFormModal
@@ -516,12 +659,13 @@ export function LibrariesPage() {
         onClose={() => setDeletingLibrary(null)}
         onConfirm={() => deletingLibrary && deleteLibraryMutation.mutate(deletingLibrary.id)}
         loading={deleteLibraryMutation.isPending}
-        title="确认删除媒体库？"
+        title="删除媒体库？"
         description={
           deletingLibrary ? (
             <p>
-              即将删除媒体库 <span className="font-medium text-ink-primary">{deletingLibrary.name}</span>
-              ，其下关联的挂载记录与逻辑条目索引也将移除（不会删除网盘源文件）。
+              即将删除媒体库{' '}
+              <span className="font-medium text-ink-primary">{deletingLibrary.name}</span>
+              ，其目录关联与片库索引将一并移除，不会删除网盘中的原始文件。
             </p>
           ) : null
         }
@@ -532,14 +676,14 @@ export function LibrariesPage() {
         onClose={() => setUnbindingMount(null)}
         onConfirm={() => unbindingMount && unbindMountMutation.mutate(unbindingMount.id)}
         loading={unbindMountMutation.isPending}
-        confirmLabel="确认解绑"
-        title="确认解绑远端目录？"
+        confirmLabel="确认移除"
+        title="移除此目录？"
         description={
           unbindingMount ? (
             <p>
-              将从媒体库移除挂载路径{' '}
+              将从媒体库移除目录{' '}
               <span className="font-mono text-ink-primary">{unbindingMount.root_path}</span>
-              （所属网盘：{unbindingMount.drive_name}）。网盘上的原始文件不会受到影响。
+              （{unbindingMount.drive_name}），网盘上的原始文件不受影响。
             </p>
           ) : null
         }

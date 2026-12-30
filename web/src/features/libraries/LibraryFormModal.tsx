@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Clapperboard, Tv } from 'lucide-react';
+import { Film, Tv } from 'lucide-react';
 import type {
   CollectionType,
   LibraryCreateRequest,
@@ -59,16 +59,18 @@ export function LibraryFormModal({
     }
     setNameError(undefined);
 
+    const normalizedSortOrder = Number.isFinite(sortOrder) ? Math.trunc(sortOrder) : 0;
+
     if (isEditing && editingLibrary) {
       await onSubmit(
-        { name: trimmed, sort_order: Number.isFinite(sortOrder) ? sortOrder : 0 },
+        { name: trimmed, sort_order: normalizedSortOrder },
         editingLibrary.id,
       );
     } else {
       await onSubmit({
         name: trimmed,
         collection_type: collectionType,
-        sort_order: Number.isFinite(sortOrder) ? sortOrder : 0,
+        sort_order: normalizedSortOrder,
       });
     }
   };
@@ -78,22 +80,21 @@ export function LibraryFormModal({
       open={open}
       onClose={saving ? () => undefined : onClose}
       title={isEditing ? '编辑媒体库' : '新建媒体库'}
-      description="定义 Emby 客户端可见的媒体库视图，可挂载多个网盘目录聚合扫描。"
       size="sm"
       footer={
         <>
-          <Button variant="secondary" onClick={onClose} disabled={saving}>
+          <Button variant="ghost" size="sm" onClick={onClose} disabled={saving}>
             取消
           </Button>
-          <Button type="submit" form="library-form" variant="primary" loading={saving}>
-            {isEditing ? '保存修改' : '创建媒体库'}
+          <Button type="submit" form="library-form" variant="primary" size="sm" loading={saving}>
+            {isEditing ? '保存' : '创建'}
           </Button>
         </>
       }
     >
       <form id="library-form" noValidate onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
         <Input
-          label="媒体库名称"
+          label="名称"
           required
           data-autofocus
           value={name}
@@ -107,23 +108,14 @@ export function LibraryFormModal({
 
         <div className="space-y-2">
           <div className="text-[12.5px] font-medium text-ink-secondary">
-            内容类型 {isEditing && <span className="text-[11.5px] text-ink-muted">（创建后不可更改）</span>}
+            内容类型
+            {isEditing && <span className="ml-1.5 text-[11.5px] font-normal text-ink-muted">不可更改</span>}
           </div>
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <div className="grid grid-cols-2 gap-2">
             {(
               [
-                {
-                  type: 'movies' as const,
-                  title: '电影 (movies)',
-                  desc: '独立影片，自动支持多版本物理源聚合。',
-                  icon: Clapperboard,
-                },
-                {
-                  type: 'tvshows' as const,
-                  title: '剧集 (tvshows)',
-                  desc: '按「剧集 → 季 → 单集」三层结构入库。',
-                  icon: Tv,
-                },
+                { type: 'movies' as const, title: '电影', icon: Film },
+                { type: 'tvshows' as const, title: '剧集', icon: Tv },
               ] as const
             ).map((opt) => {
               const Icon = opt.icon;
@@ -133,25 +125,22 @@ export function LibraryFormModal({
                   key={opt.type}
                   type="button"
                   disabled={isEditing}
+                  aria-pressed={selected}
                   onClick={() => setCollectionType(opt.type)}
                   className={cn(
-                    'flex flex-col items-start rounded-lg border p-3 text-left transition-colors',
+                    'flex items-center gap-2 rounded-md border px-3 py-2.5 text-left text-[13px] transition-colors',
                     selected
-                      ? 'border-accent-border bg-accent-soft'
-                      : 'border-border-default bg-surface-subtle hover:border-border-strong',
-                    isEditing && 'opacity-70',
+                      ? 'border-border-strong bg-surface-active font-medium text-ink-primary'
+                      : 'border-border-default bg-surface-subtle text-ink-secondary hover:border-border-strong hover:text-ink-primary',
+                    isEditing && 'opacity-65',
                   )}
                 >
-                  <div className="flex items-center gap-2 text-[13px] font-medium text-ink-primary">
-                    <Icon
-                      className={cn('h-4 w-4', selected ? 'text-accent-text' : 'text-ink-muted')}
-                      strokeWidth={1.75}
-                    />
-                    {opt.title}
-                  </div>
-                  <p className="mt-1 text-[11.5px] leading-snug text-ink-secondary">
-                    {opt.desc}
-                  </p>
+                  <Icon
+                    className={cn('h-4 w-4 shrink-0', selected ? 'text-accent-text' : 'text-ink-muted')}
+                    strokeWidth={1.65}
+                    aria-hidden="true"
+                  />
+                  <span>{opt.title}</span>
                 </button>
               );
             })}
@@ -161,10 +150,11 @@ export function LibraryFormModal({
         <Input
           label="排序权重"
           type="number"
+          step={1}
           mono
           value={sortOrder}
           onChange={(e) => setSortOrder(Number(e.target.value))}
-          hint="数值越小，在 Rex / Infuse 首页排列越靠前。"
+          hint="数值越小，在播放器中排列越靠前。"
         />
       </form>
     </Modal>

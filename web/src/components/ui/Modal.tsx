@@ -19,9 +19,9 @@ export interface ModalProps {
 }
 
 const sizeClasses: Record<ModalSize, string> = {
-  sm: 'max-w-[420px]',
-  md: 'max-w-[520px]',
-  lg: 'max-w-[640px]',
+  sm: 'max-w-[400px]',
+  md: 'max-w-[480px]',
+  lg: 'max-w-[620px]',
 };
 
 export function Modal({
@@ -56,33 +56,38 @@ export function Modal({
         ref={panelRef}
         tabIndex={-1}
         className={cn(
-          'animate-modal-in relative z-10 flex max-h-[90vh] w-full flex-col overflow-hidden rounded-xl border border-border-default bg-surface-elevated shadow-lg focus:outline-none',
+          'animate-modal-in relative z-10 flex max-h-[86vh] w-full flex-col overflow-hidden rounded-[10px] border border-border-default bg-surface-elevated shadow-panel focus:outline-none',
           sizeClasses[size],
           className,
         )}
       >
-        <div className="flex items-start justify-between gap-4 border-b border-border-subtle px-5 py-4 shrink-0">
+        <div className="flex shrink-0 items-start justify-between gap-4 border-b border-border-subtle px-5 py-4">
           <div className="min-w-0 space-y-0.5">
-            <h2 id={titleId} className="text-[15px] font-semibold text-ink-primary">{title}</h2>
+            <h2
+              id={titleId}
+              className="text-[15px] leading-[20px] font-semibold tracking-[-0.015em] text-ink-primary"
+            >
+              {title}
+            </h2>
             {description && (
-              <p className="text-[12.5px] text-ink-secondary">{description}</p>
+              <p className="text-[12.5px] leading-[18px] text-ink-muted">{description}</p>
             )}
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="关闭弹窗"
-            title="关闭弹窗"
+            aria-label="关闭"
+            title="关闭"
             className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-ink-muted hover:bg-surface-hover hover:text-ink-primary transition-colors"
           >
-            <X className="h-4 w-4" strokeWidth={1.75} />
+            <X className="h-4 w-4" strokeWidth={1.65} />
           </button>
         </div>
 
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">{children}</div>
 
         {footer && (
-          <div className="flex items-center justify-end gap-2 border-t border-border-subtle bg-surface-subtle/60 px-5 py-3.5 shrink-0">
+          <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border-subtle px-5 py-3.5">
             {footer}
           </div>
         )}

@@ -14,14 +14,14 @@ export function ThemeToggle({ className }: { className?: string }) {
       title={label}
       aria-label={label}
       className={cn(
-        'inline-flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-md border border-transparent text-ink-secondary hover:border-border-default hover:bg-surface-hover hover:text-ink-primary transition-colors',
+        'inline-flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-md text-ink-muted hover:bg-surface-hover hover:text-ink-primary transition-colors duration-150',
         className,
       )}
     >
       {isDark ? (
-        <Sun className="h-4 w-4" strokeWidth={1.75} />
+        <Sun className="h-4 w-4" strokeWidth={1.65} />
       ) : (
-        <Moon className="h-4 w-4" strokeWidth={1.75} />
+        <Moon className="h-4 w-4" strokeWidth={1.65} />
       )}
     </button>
   );

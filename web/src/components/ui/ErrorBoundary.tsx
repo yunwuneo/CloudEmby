@@ -13,7 +13,7 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, State> {
   static getDerivedStateFromError(error: Error): State {
     return {
       hasError: true,
-      message: error.message || '页面渲染出现未预期异常',
+      message: error.message || '页面出现异常，请刷新重试。',
     };
   }
 
@@ -24,25 +24,31 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, State> {
   render() {
     if (this.state.hasError) {
       return (
-        <div className="flex min-h-screen items-center justify-center bg-canvas p-6">
-          <div className="w-full max-w-md rounded-xl border border-border-default bg-surface p-6 text-center shadow-md">
-            <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-xl border border-status-danger-border bg-status-danger-bg text-status-danger-text">
-              <AlertTriangle className="h-5 w-5" strokeWidth={1.75} />
-            </div>
-            <h1 className="text-[16px] font-semibold text-ink-primary">控制台渲染异常</h1>
-            <p className="mt-1.5 text-[12.5px] text-ink-secondary break-words">
+        <div className="flex h-screen w-screen items-center justify-center overflow-hidden bg-canvas p-6">
+          <div className="w-full max-w-sm text-center">
+            <AlertTriangle
+              className="mx-auto mb-3 h-6 w-6 text-status-danger-text"
+              strokeWidth={1.65}
+              aria-hidden="true"
+            />
+            <h1 className="text-[15px] font-semibold tracking-[-0.015em] text-ink-primary">
+              页面加载异常
+            </h1>
+            <p className="mt-1.5 text-[12.5px] leading-[18px] text-ink-muted break-words">
               {this.state.message}
             </p>
             <div className="mt-5 flex justify-center gap-2">
               <Button
                 variant="secondary"
+                size="sm"
                 onClick={() => this.setState({ hasError: false, message: '' })}
               >
-                重试渲染
+                重试
               </Button>
               <Button
                 variant="primary"
-                icon={<RefreshCw className="h-3.5 w-3.5" />}
+                size="sm"
+                icon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />}
                 onClick={() => window.location.reload()}
               >
                 刷新页面

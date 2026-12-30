@@ -34,11 +34,12 @@ export function ConfirmDialog({
       closeOnBackdrop={!loading}
       footer={
         <>
-          <Button variant="secondary" onClick={onClose} disabled={loading}>
+          <Button variant="ghost" size="sm" onClick={onClose} disabled={loading}>
             {cancelLabel}
           </Button>
           <Button
             variant={variant}
+            size="sm"
             loading={loading}
             onClick={onConfirm}
             data-autofocus
@@ -48,7 +49,7 @@ export function ConfirmDialog({
         </>
       }
     >
-      <div className="text-[13px] text-ink-secondary leading-relaxed">{description}</div>
+      <div className="text-[13px] leading-[20px] text-ink-secondary">{description}</div>
     </Modal>
   );
 }

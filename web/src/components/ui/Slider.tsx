@@ -78,7 +78,7 @@ export function Slider({
           }}
           className="ce-slider flex-1"
         />
-        <div className="flex items-center shrink-0">
+        <div className="flex shrink-0 items-center">
           <input
             type="number"
             min={min}
@@ -114,13 +114,13 @@ export function Slider({
               onChange(clamped);
             }}
             className={cn(
-              'h-[32px] w-[72px] rounded-l-md border bg-surface-subtle px-2 text-right font-mono text-[12px] text-ink-primary tabular-nums focus:border-accent-border',
+              'h-[30px] w-[54px] rounded-l-md border bg-surface-subtle px-2 text-center font-mono text-[12px] text-ink-primary tabular-nums focus:border-border-strong',
               unit ? 'rounded-r-none border-r-0' : 'rounded-r-md',
               error ? 'border-status-danger-border' : 'border-border-default',
             )}
           />
           {unit && (
-            <span className="inline-flex h-[32px] items-center rounded-r-md border border-border-default bg-surface-elevated px-2 font-mono text-[11px] text-ink-muted">
+            <span className="inline-flex h-[30px] items-center rounded-r-md border border-border-default bg-surface-subtle px-2 font-mono text-[11px] text-ink-muted">
               {unit}
             </span>
           )}
@@ -129,7 +129,7 @@ export function Slider({
       {error ? (
         <p className="text-[12px] text-status-danger-text">{error}</p>
       ) : hint ? (
-        <p className="text-[12px] text-ink-muted leading-relaxed">{hint}</p>
+        <p className="text-[12px] text-ink-muted leading-snug">{hint}</p>
       ) : null}
     </div>
   );

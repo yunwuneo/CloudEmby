@@ -1,6 +1,15 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { CheckCircle2, PlugZap, QrCode, XCircle } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import {
+  ArrowRight,
+  CheckCircle2,
+  ChevronRight,
+  PlugZap,
+  QrCode,
+  XCircle,
+} from 'lucide-react';
 import { api, getErrorMessage } from '../../lib/api-client';
+import { cn } from '../../lib/cn';
 import type {
   BaiduStreamMode,
   DriveCreateRequest,
@@ -10,13 +19,13 @@ import type {
   DriveUpdateRequest,
 } from '../../types/admin';
 import { Drawer } from '../../components/ui/Drawer';
-import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
 import { SegmentedControl } from '../../components/ui/SegmentedControl';
 import { Slider } from '../../components/ui/Slider';
+import { StatusDot } from '../../components/ui/StatusDot';
 import { Switch } from '../../components/ui/Switch';
-import { cn } from '../../lib/cn';
+import { formatTokenExpiry, getProviderLabel } from './DriveRow';
 
 interface DriveFormDrawerProps {
   open: boolean;
@@ -63,6 +72,7 @@ export function DriveFormDrawer({
   onSubmit,
 }: DriveFormDrawerProps) {
   const isEditing = Boolean(editingDrive);
+  const isMock = editingDrive?.provider_type === 'mock';
   const is115 = editingDrive?.provider_type === '115_open';
   const isBaidu = editingDrive?.provider_type === 'baidu_netdisk';
 
@@ -90,7 +100,7 @@ export function DriveFormDrawer({
     testSeqRef.current += 1;
     setTesting(false);
     if (!open) {
-      // Security: immediately wipe in-memory credentials when drawer closes
+      // Immediately clear in-memory plaintext credentials when drawer closes
       setToken('');
       setPassword('');
       setAccessToken('');
@@ -148,14 +158,14 @@ export function DriveFormDrawer({
     if (!forTest && !name.trim()) {
       next.name = '请输入网盘名称';
     }
-    if (is115) {
+    if (isMock || is115) {
       setErrors(next);
       return Object.keys(next).length === 0;
     }
     if (isBaidu) {
       const trimmedAppKey = appKey.trim();
       if (trimmedAppKey && !BAIDU_APP_KEY_RE.test(trimmedAppKey)) {
-        next.app_key = 'AppKey 仅允许字母、数字、下划线与短横线（1–128 位）';
+        next.app_key = 'AppKey 仅支持字母、数字、下划线或短横线';
       }
       setErrors(next);
       return Object.keys(next).length === 0;
@@ -163,21 +173,22 @@ export function DriveFormDrawer({
 
     const cleanBase = normalizeUrl(baseUrl);
     if (!cleanBase) {
-      next.base_url = '请输入 OpenList 服务地址';
+      next.base_url = '请输入服务地址';
     } else if (!isValidHttpUrl(cleanBase)) {
-      next.base_url = '服务地址必须以 http:// 或 https:// 开头';
+      next.base_url = '地址需以 http:// 或 https:// 开头';
     }
 
     const cleanPublic = normalizeUrl(publicBaseUrl);
     if (cleanPublic && !isValidHttpUrl(cleanPublic)) {
-      next.public_base_url = '公网地址必须以 http:// 或 https:// 开头';
+      next.public_base_url = '地址需以 http:// 或 https:// 开头';
     }
 
-    const canReuseSaved = isEditing && editingDrive?.auth_mode === authMode && editingDrive.has_credentials;
+    const canReuseSaved =
+      isEditing && editingDrive?.auth_mode === authMode && editingDrive.has_credentials;
 
     if (authMode === 'token') {
       if (!token.trim() && !canReuseSaved) {
-        next.token = '请输入静态 API Token';
+        next.token = '请输入访问令牌';
       }
     } else {
       if (!username.trim() && !canReuseSaved) {
@@ -193,12 +204,12 @@ export function DriveFormDrawer({
   };
 
   const handleTest = async () => {
-    if (!validate(true)) return;
+    if (!isMock && !validate(true)) return;
     const seq = ++testSeqRef.current;
     setTesting(true);
     setTestResult(null);
     try {
-      if (is115 && editingDrive) {
+      if ((isMock || is115) && editingDrive) {
         const result = await api.drives.testById(editingDrive.id);
         if (seq !== testSeqRef.current) return;
         setTestResult(result);
@@ -256,7 +267,7 @@ export function DriveFormDrawer({
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!validate(false)) return;
+    if (isMock || !validate(false)) return;
 
     if (is115 && editingDrive) {
       const clampedQps = Math.min(3.0, Math.max(0.5, Number(rateLimitQps.toFixed(1))));
@@ -322,365 +333,455 @@ export function DriveFormDrawer({
 
   const maskHint =
     isEditing && editingDrive?.has_credentials
-      ? `已保存（${editingDrive.credential_mask || '••••••••'}），留空则不修改`
+      ? `已存 ${editingDrive.credential_mask || '••••••••'}，留空保持现有凭据`
       : undefined;
+
+  const drawerTitle = isMock
+    ? editingDrive?.name ?? '演示源'
+    : is115
+      ? editingDrive?.name ?? '115 网盘'
+      : isBaidu
+        ? editingDrive?.name ?? '百度网盘'
+        : isEditing
+          ? editingDrive?.name ?? 'OpenList'
+          : '添加 OpenList';
+
+  const drawerSubtitle = isEditing && editingDrive ? getProviderLabel(editingDrive.provider_type) : undefined;
+
+  const testResultBanner = testResult ? (
+    <div
+      className={cn(
+        'animate-fade-in flex items-start gap-2 text-[12px] leading-[18px]',
+        testResult.ok ? 'text-status-ok-text' : 'text-status-danger-text',
+      )}
+    >
+      {testResult.ok ? (
+        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+      ) : (
+        <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+      )}
+      <span className="min-w-0 break-words">
+        {testResult.ok ? (
+          <>
+            连接正常 · <span className="font-mono tabular-nums">{testResult.latency_ms}ms</span>
+            {testResult.message ? ` · ${testResult.message}` : ''}
+          </>
+        ) : (
+          testResult.message || '连接失败，请检查地址与凭据'
+        )}
+      </span>
+    </div>
+  ) : null;
 
   return (
     <Drawer
       open={open}
       onClose={saving ? () => undefined : onClose}
       width="form"
-      title={
-        is115
-          ? '编辑 115 开放平台网盘'
-          : isBaidu
-            ? '编辑百度网盘'
-            : isEditing
-              ? '编辑 OpenList 网盘'
-              : '添加 OpenList 网盘'
-      }
-      subtitle={
-        is115
-          ? '可修改显示名称、扫描限流阈值与启停状态；更新凭证请点击「重新扫码」。'
-          : isBaidu
-            ? '可修改名称、播放流模式、限流阈值或可选更新 Token；也可通过设备码重新扫码续期。'
-            : '支持 OpenList / AList v3 HTTP API，保存后凭证自动加密脱敏。'
-      }
+      title={drawerTitle}
+      subtitle={drawerSubtitle}
       footer={
         <div className="space-y-3">
-          {testResult && (
-            <div
-              className={cn(
-                'animate-fade-in flex items-start gap-2 rounded-lg border px-3 py-2.5 text-[12.5px]',
-                testResult.ok
-                  ? 'border-status-ok-border bg-status-ok-bg text-status-ok-text'
-                  : 'border-status-danger-border bg-status-danger-bg text-status-danger-text',
-              )}
-            >
-              {testResult.ok ? (
-                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={2} />
-              ) : (
-                <XCircle className="mt-0.5 h-4 w-4 shrink-0" strokeWidth={2} />
-              )}
-              <span className="min-w-0 break-words leading-snug">
-                {testResult.ok ? (
-                  <>
-                    连接验证成功 · 响应 <span className="font-mono tabular-nums">{testResult.latency_ms}ms</span>
-                    {testResult.message ? ` · ${testResult.message}` : ''}
-                  </>
-                ) : (
-                  testResult.message || '连接测试失败，请检查地址与凭证'
-                )}
-              </span>
-            </div>
-          )}
-
+          {testResultBanner}
           <div className="flex items-center justify-between gap-2">
             <Button
               variant="secondary"
+              size="sm"
               loading={testing}
               disabled={saving}
-              icon={<PlugZap className="h-3.5 w-3.5" strokeWidth={1.75} />}
+              icon={<PlugZap className="h-3.5 w-3.5" strokeWidth={1.65} />}
               onClick={() => void handleTest()}
             >
               测试连接
             </Button>
-            <div className="flex items-center gap-2">
-              <Button variant="ghost" onClick={onClose} disabled={saving}>
-                取消
+
+            {isMock ? (
+              <Button variant="ghost" size="sm" onClick={onClose}>
+                关闭
               </Button>
-              <Button
-                type="submit"
-                form="drive-form"
-                variant="primary"
-                loading={saving}
-              >
-                保存网盘
-              </Button>
-            </div>
+            ) : (
+              <div className="flex items-center gap-2">
+                <Button variant="ghost" size="sm" onClick={onClose} disabled={saving}>
+                  取消
+                </Button>
+                <Button
+                  type="submit"
+                  form="drive-form"
+                  variant="primary"
+                  size="sm"
+                  loading={saving}
+                >
+                  保存
+                </Button>
+              </div>
+            )}
           </div>
         </div>
       }
     >
-      <form id="drive-form" noValidate onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
-        <Input
-          label="网盘名称"
-          required
-          data-autofocus
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          placeholder={
-            is115
-              ? '例如：我的 115 主盘'
-              : isBaidu
-                ? '例如：我的百度网盘'
-                : '例如：家庭 OpenList 主库'
-          }
-          error={errors.name}
-        />
+      {isMock && editingDrive ? (
+        <div className="space-y-6">
+          <p className="text-[13px] leading-[20px] text-ink-secondary">
+            内置演示数据源，用于快速体验媒体库扫描与播放器接入，无需外部账号或网络凭据。
+          </p>
 
-        {is115 && editingDrive ? (
-          <>
-            <div className="space-y-2.5 rounded-lg border border-border-subtle bg-surface-subtle/60 p-3.5 text-[12.5px]">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-ink-muted">驱动类型</span>
-                <Badge variant="accent">115 开放平台</Badge>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-ink-muted">已绑定 AppID</span>
-                <span className="font-mono text-[12px] text-ink-primary">
-                  {editingDrive.app_id_mask || '••••'}
-                </span>
-              </div>
+          <dl className="divide-y divide-border-subtle border-y border-border-subtle text-[13px]">
+            <div className="flex items-center justify-between gap-4 py-3">
+              <dt className="text-ink-muted">平台</dt>
+              <dd className="text-ink-primary">演示源</dd>
+            </div>
+            <div className="flex items-center justify-between gap-4 py-3">
+              <dt className="text-ink-muted">状态</dt>
+              <dd>
+                <StatusDot
+                  tone={editingDrive.is_enabled ? 'ok' : 'muted'}
+                  label={editingDrive.is_enabled ? '已启用' : '已停用'}
+                />
+              </dd>
+            </div>
+            <div className="flex items-center justify-between gap-4 py-3">
+              <dt className="text-ink-muted">关联目录</dt>
+              <dd className="text-ink-primary tabular-nums">{editingDrive.mount_count} 个目录</dd>
+            </div>
+          </dl>
+
+          <Link
+            to="/settings?tab=advanced"
+            onClick={onClose}
+            className="inline-flex items-center gap-1 text-[12.5px] font-medium text-accent-text hover:underline"
+          >
+            <span>在设置中配置自定义演示流</span>
+            <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.65} />
+          </Link>
+        </div>
+      ) : (
+        <form id="drive-form" noValidate onSubmit={(e) => void handleSubmit(e)} className="space-y-5">
+          {is115 && editingDrive && (
+            <div className="space-y-3">
+              <dl className="divide-y divide-border-subtle border-y border-border-subtle text-[13px]">
+                <div className="flex items-center justify-between gap-4 py-2.5">
+                  <dt className="text-ink-muted">平台</dt>
+                  <dd className="text-ink-primary">115 网盘</dd>
+                </div>
+                <div className="flex items-center justify-between gap-4 py-2.5">
+                  <dt className="text-ink-muted">已绑定 AppID</dt>
+                  <dd className="font-mono text-[12px] text-ink-primary tabular-nums">
+                    {editingDrive.app_id_mask || '••••'}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-4 py-2.5">
+                  <dt className="text-ink-muted">授权有效期</dt>
+                  <dd className="text-[12.5px] text-ink-secondary tabular-nums">
+                    {editingDrive.auth_status === 'reauth_required'
+                      ? '需重新授权'
+                      : formatTokenExpiry(editingDrive.token_expires_at)}
+                  </dd>
+                </div>
+              </dl>
+
               {onReauth && (
-                <div className="border-t border-border-subtle pt-2.5">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    icon={<QrCode className="h-3.5 w-3.5" strokeWidth={1.75} />}
-                    className="w-full"
-                    onClick={() => onReauth(editingDrive)}
-                  >
-                    前往重新扫码续期
-                  </Button>
-                </div>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  icon={<QrCode className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                  onClick={() => onReauth(editingDrive)}
+                >
+                  重新扫码续期
+                </Button>
               )}
             </div>
+          )}
 
-            <div className="border-t border-border-subtle pt-4">
-              <Slider
-                label="扫描限流阈值"
-                value={rateLimitQps}
-                min={0.5}
-                max={3.0}
-                step={0.1}
-                unit="QPS"
-                extraMeta="官方建议 ≤ 1.5 QPS"
-                hint="范围 0.5–3.0 QPS，默认 1.0 QPS 可稳定避免目录列举与换链风控。"
-                onChange={setRateLimitQps}
-              />
-            </div>
-          </>
-        ) : isBaidu && editingDrive ? (
-          <>
-            <div className="space-y-2.5 rounded-lg border border-border-subtle bg-surface-subtle/60 p-3.5 text-[12.5px]">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-ink-muted">驱动类型</span>
-                <Badge variant="info">百度网盘</Badge>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-ink-muted">已绑定 AppKey</span>
-                <span className="font-mono text-[12px] text-ink-primary">
-                  {editingDrive.app_id_mask || '未设置'}
-                </span>
-              </div>
-              {editingDrive.username_hint && (
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-ink-muted">关联账号</span>
-                  <span className="font-mono text-[12px] text-ink-secondary">
-                    {editingDrive.username_hint}
-                  </span>
+          {isBaidu && editingDrive && (
+            <div className="space-y-3">
+              <dl className="divide-y divide-border-subtle border-y border-border-subtle text-[13px]">
+                <div className="flex items-center justify-between gap-4 py-2.5">
+                  <dt className="text-ink-muted">平台</dt>
+                  <dd className="text-ink-primary">百度网盘</dd>
                 </div>
-              )}
+                {editingDrive.username_hint && (
+                  <div className="flex items-center justify-between gap-4 py-2.5">
+                    <dt className="text-ink-muted">关联账号</dt>
+                    <dd className="font-mono text-[12px] text-ink-primary">
+                      {editingDrive.username_hint}
+                    </dd>
+                  </div>
+                )}
+                <div className="flex items-center justify-between gap-4 py-2.5">
+                  <dt className="text-ink-muted">已绑定 AppKey</dt>
+                  <dd className="font-mono text-[12px] text-ink-primary tabular-nums">
+                    {editingDrive.app_id_mask || '未设置'}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-4 py-2.5">
+                  <dt className="text-ink-muted">授权有效期</dt>
+                  <dd className="text-[12.5px] text-ink-secondary tabular-nums">
+                    {editingDrive.auth_status === 'reauth_required'
+                      ? '需重新授权'
+                      : formatTokenExpiry(editingDrive.token_expires_at)}
+                  </dd>
+                </div>
+              </dl>
+
               {onReauth && (
-                <div className="border-t border-border-subtle pt-2.5">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    icon={<QrCode className="h-3.5 w-3.5" strokeWidth={1.75} />}
-                    className="w-full"
-                    onClick={() => onReauth(editingDrive)}
-                  >
-                    前往重新扫码续期
-                  </Button>
-                </div>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  icon={<QrCode className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                  onClick={() => onReauth(editingDrive)}
+                >
+                  重新扫码续期
+                </Button>
               )}
             </div>
+          )}
 
-            <div className="space-y-2 pt-1">
-              <div className="text-[12.5px] font-medium text-ink-secondary">播放流模式</div>
+          <Input
+            label="名称"
+            required
+            data-autofocus
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder={
+              is115
+                ? '例如：我的 115 主盘'
+                : isBaidu
+                  ? '例如：百度归档盘'
+                  : '例如：家庭 OpenList'
+            }
+            error={errors.name}
+          />
+
+          {isBaidu && (
+            <div className="space-y-2">
+              <div className="text-[12.5px] font-medium text-ink-secondary">播放方式</div>
               <SegmentedControl<BaiduStreamMode>
-                ariaLabel="播放流模式"
+                ariaLabel="播放方式"
                 value={streamMode}
                 onChange={setStreamMode}
                 options={[
-                  { value: 'proxy', label: '服务端代理流（推荐）' },
-                  { value: 'redirect', label: '302 直链转发' },
+                  { value: 'proxy', label: '服务端中转（推荐）' },
+                  { value: 'redirect', label: '网盘直连' },
                 ]}
               />
-              <p className="text-[11.5px] leading-relaxed text-ink-muted">
+              <p className="text-[12px] leading-[18px] text-ink-muted">
                 {streamMode === 'proxy'
-                  ? '服务端代理透传 Range 拉流，可解决 Rex / Infuse 播放 >20MB 文件触发 403 的问题。'
-                  : '直接返回百度网盘 302 临时链接，节省服务端带宽但部分播放器可能出现 403。'}
+                  ? '由服务端转发视频流，播放大文件更稳定。'
+                  : '直接返回网盘临时地址，节省服务端带宽。'}
               </p>
             </div>
+          )}
 
-            <div className="border-t border-border-subtle pt-4">
-              <Slider
-                label="扫描限流阈值"
-                value={rateLimitQps}
-                min={0.5}
-                max={5.0}
-                step={0.1}
-                unit="QPS"
-                extraMeta="建议 1.0–2.5 QPS"
-                hint="范围 0.5–5.0 QPS，默认 2.0 QPS 可兼顾扫描效率与接口限流保护。"
-                onChange={setRateLimitQps}
+          {!is115 && !isBaidu && (
+            <>
+              <Input
+                label="服务地址"
+                required
+                mono
+                value={baseUrl}
+                onChange={(e) => setBaseUrl(e.target.value)}
+                placeholder="https://pan.example.com"
+                error={errors.base_url}
               />
-            </div>
 
-            <div className="space-y-3 rounded-lg border border-border-subtle bg-surface-subtle/50 p-3.5">
-              <div className="text-[12px] font-medium text-ink-secondary">
-                可选：更新凭证（留空则保留已保存密文）
-              </div>
               <Input
-                label="Access Token"
-                type="password"
+                label="公网访问地址（可选）"
                 mono
-                value={accessToken}
-                onChange={(e) => setAccessToken(e.target.value)}
-                placeholder={maskHint ?? '输入新的 access_token（可选）'}
+                value={publicBaseUrl}
+                onChange={(e) => setPublicBaseUrl(e.target.value)}
+                placeholder="https://media-pan.example.com"
+                hint="内外网分离时，用于改写播放器访问的地址域名。"
+                error={errors.public_base_url}
               />
-              <Input
-                label="Refresh Token"
-                type="password"
-                mono
-                value={refreshToken}
-                onChange={(e) => setRefreshToken(e.target.value)}
-                placeholder="输入新的 refresh_token（可选）"
-              />
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <Input
-                  label="AppKey"
-                  mono
-                  value={appKey}
-                  onChange={(e) => setAppKey(e.target.value)}
-                  placeholder={editingDrive.app_id_mask ? `已存 ${editingDrive.app_id_mask}` : '留空不修改'}
-                  error={errors.app_key}
-                />
-                <Input
-                  label="SecretKey"
-                  type="password"
-                  mono
-                  value={secretKey}
-                  onChange={(e) => setSecretKey(e.target.value)}
-                  placeholder="留空不修改"
+
+              <div className="space-y-2">
+                <div className="text-[12.5px] font-medium text-ink-secondary">认证方式</div>
+                <SegmentedControl<AuthModeChoice>
+                  ariaLabel="认证方式"
+                  value={authMode}
+                  onChange={(next) => {
+                    if (next === authMode) return;
+                    setAuthMode(next);
+                    if (next === 'token') {
+                      setUsername('');
+                      setPassword('');
+                    } else {
+                      setToken('');
+                    }
+                    setErrors((prev) => ({
+                      ...prev,
+                      token: undefined,
+                      username: undefined,
+                      password: undefined,
+                    }));
+                  }}
+                  options={[
+                    { value: 'token', label: '令牌' },
+                    { value: 'password', label: '账号密码' },
+                  ]}
                 />
               </div>
-            </div>
-          </>
-        ) : (
-          <>
-            <Input
-              label="OpenList 服务地址"
-              required
-              mono
-              value={baseUrl}
-              onChange={(e) => setBaseUrl(e.target.value)}
-              placeholder="https://pan.example.com"
-              hint="后端容器访问 OpenList 的地址，提交前将自动去除末尾 /。"
-              error={errors.base_url}
-            />
 
-            <Input
-              label="公网直链重写地址（可选）"
-              mono
-              value={publicBaseUrl}
-              onChange={(e) => setPublicBaseUrl(e.target.value)}
-              placeholder="https://media-pan.example.com"
-              hint="用于 Docker 内外网分离场景：若服务地址为内网地址，将把返回的代理直链域名重写为该公网地址供播放器访问。"
-              error={errors.public_base_url}
-            />
-
-            <div className="space-y-2 pt-1">
-              <div className="text-[12.5px] font-medium text-ink-secondary">鉴权方式</div>
-              <SegmentedControl<AuthModeChoice>
-                ariaLabel="鉴权方式"
-                value={authMode}
-                onChange={(next) => {
-                  setAuthMode(next);
-                  setErrors((prev) => ({
-                    ...prev,
-                    token: undefined,
-                    username: undefined,
-                    password: undefined,
-                  }));
-                }}
-                options={[
-                  { value: 'token', label: '静态 Token' },
-                  { value: 'password', label: '用户名 + 密码' },
-                ]}
-              />
-            </div>
-
-            {authMode === 'token' ? (
-              <Input
-                label="API Token"
-                type="password"
-                mono
-                required={!isEditing || editingDrive?.auth_mode !== 'token' || !editingDrive?.has_credentials}
-                value={token}
-                onChange={(e) => setToken(e.target.value)}
-                placeholder={
-                  isEditing && editingDrive?.auth_mode === 'token' && maskHint
-                    ? maskHint
-                    : '粘贴 OpenList 管理员或只读令牌'
-                }
-                error={errors.token}
-              />
-            ) : (
-              <div className="space-y-3 rounded-lg border border-border-subtle bg-surface-subtle/50 p-3.5">
+              {authMode === 'token' ? (
                 <Input
-                  label="用户名"
-                  required={!isEditing || editingDrive?.auth_mode !== 'password' || !editingDrive?.has_credentials}
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value)}
-                  placeholder="OpenList 登录用户名"
-                  error={errors.username}
-                />
-                <Input
-                  label="密码"
+                  label="访问令牌"
                   type="password"
-                  required={!isEditing || editingDrive?.auth_mode !== 'password' || !editingDrive?.has_credentials}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder={
-                    isEditing && editingDrive?.auth_mode === 'password' && maskHint
-                      ? maskHint
-                      : '请输入密码（后台自动换取 JWT）'
+                  mono
+                  required={
+                    !isEditing ||
+                    editingDrive?.auth_mode !== 'token' ||
+                    !editingDrive?.has_credentials
                   }
-                  error={errors.password}
+                  value={token}
+                  onChange={(e) => setToken(e.target.value)}
+                  placeholder={
+                    isEditing && editingDrive?.auth_mode === 'token' && maskHint
+                      ? maskHint
+                      : '粘贴 OpenList 访问令牌'
+                  }
+                  error={errors.token}
                 />
-              </div>
-            )}
+              ) : (
+                <div className="space-y-3">
+                  <Input
+                    label="用户名"
+                    required={
+                      !isEditing ||
+                      editingDrive?.auth_mode !== 'password' ||
+                      !editingDrive?.has_credentials
+                    }
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder="OpenList 登录用户名"
+                    error={errors.username}
+                  />
+                  <Input
+                    label="密码"
+                    type="password"
+                    required={
+                      !isEditing ||
+                      editingDrive?.auth_mode !== 'password' ||
+                      !editingDrive?.has_credentials
+                    }
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder={
+                      isEditing && editingDrive?.auth_mode === 'password' && maskHint
+                        ? maskHint
+                        : '请输入密码'
+                    }
+                    error={errors.password}
+                  />
+                </div>
+              )}
+            </>
+          )}
 
-            <div className="border-t border-border-subtle pt-4">
-              <Slider
-                label="扫描限流阈值"
-                value={rateLimitQps}
-                min={0.5}
-                max={10.0}
-                step={0.5}
-                unit="QPS"
-                extraMeta="令牌桶 + 指数退避"
-                hint="限制每秒目录列举请求次数，避免触发上游网盘接口风控。"
-                onChange={setRateLimitQps}
+          <div className="border-t border-border-subtle pt-4">
+            <Switch
+              label="启用"
+              description="停用后暂不参与目录浏览与媒体库同步。"
+              checked={isEnabled}
+              onChange={setIsEnabled}
+            />
+          </div>
+
+          <details className="group border-t border-border-subtle pt-3.5">
+            <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[12.5px] font-medium text-ink-secondary hover:text-ink-primary select-none [&::-webkit-details-marker]:hidden">
+              <ChevronRight
+                className="h-3.5 w-3.5 text-ink-muted transition-transform duration-150 group-open:rotate-90"
+                strokeWidth={1.65}
               />
-            </div>
-          </>
-        )}
+              <span>高级选项</span>
+            </summary>
 
-        <div className="border-t border-border-subtle pt-4">
-          <Switch
-            label="立即启用"
-            description="停用后该网盘不会出现在远程目录选择器中，也不会触发新的扫描。"
-            checked={isEnabled}
-            onChange={setIsEnabled}
-          />
-        </div>
-      </form>
+            <div className="mt-4 space-y-4">
+              {is115 ? (
+                <Slider
+                  label="请求频率限制"
+                  value={rateLimitQps}
+                  min={0.5}
+                  max={3.0}
+                  step={0.1}
+                  unit="QPS"
+                  hint="建议保持在 1.0–1.5 QPS，降低触发风控的概率。"
+                  onChange={setRateLimitQps}
+                />
+              ) : isBaidu ? (
+                <>
+                  <Slider
+                    label="请求频率限制"
+                    value={rateLimitQps}
+                    min={0.5}
+                    max={5.0}
+                    step={0.1}
+                    unit="QPS"
+                    hint="默认 2.0 QPS，兼顾同步效率与接口稳定。"
+                    onChange={setRateLimitQps}
+                  />
+
+                  <div className="space-y-3 border-t border-border-subtle pt-4">
+                    <p className="text-[12px] text-ink-muted">
+                      可选：更新凭据，留空保持现有凭据。
+                    </p>
+                    <Input
+                      label="Access Token"
+                      type="password"
+                      mono
+                      value={accessToken}
+                      onChange={(e) => setAccessToken(e.target.value)}
+                      placeholder={maskHint ?? '输入新的 Access Token'}
+                    />
+                    <Input
+                      label="Refresh Token"
+                      type="password"
+                      mono
+                      value={refreshToken}
+                      onChange={(e) => setRefreshToken(e.target.value)}
+                      placeholder="输入新的 Refresh Token"
+                    />
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <Input
+                        label="AppKey"
+                        mono
+                        value={appKey}
+                        onChange={(e) => setAppKey(e.target.value)}
+                        placeholder={
+                          editingDrive?.app_id_mask
+                            ? `已存 ${editingDrive.app_id_mask}`
+                            : '留空保持现有凭据'
+                        }
+                        error={errors.app_key}
+                      />
+                      <Input
+                        label="SecretKey"
+                        type="password"
+                        mono
+                        value={secretKey}
+                        onChange={(e) => setSecretKey(e.target.value)}
+                        placeholder="留空保持现有凭据"
+                      />
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <Slider
+                  label="请求频率限制"
+                  value={rateLimitQps}
+                  min={0.5}
+                  max={10.0}
+                  step={0.5}
+                  unit="QPS"
+                  hint="限制每秒目录请求次数，避免触发上游限流。"
+                  onChange={setRateLimitQps}
+                />
+              )}
+            </div>
+          </details>
+        </form>
+      )}
     </Drawer>
   );
 }

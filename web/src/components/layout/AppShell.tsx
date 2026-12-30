@@ -1,23 +1,24 @@
-import { useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { Outlet } from 'react-router-dom';
 import { Sidebar } from './Sidebar';
-import { Topbar } from './Topbar';
+import { WorkbenchProvider } from './ViewHeader';
 
 export function AppShell() {
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
+  const openMobileNav = useCallback(() => setMobileNavOpen(true), []);
+  const closeMobileNav = useCallback(() => setMobileNavOpen(false), []);
+
+  const workbenchValue = useMemo(() => ({ openMobileNav }), [openMobileNav]);
+
   return (
-    <div className="min-h-screen bg-canvas text-ink-primary">
-      <Sidebar
-        mobileOpen={mobileNavOpen}
-        onCloseMobile={() => setMobileNavOpen(false)}
-      />
-      <div className="flex min-h-screen flex-col lg:pl-[228px]">
-        <Topbar onOpenMobileNav={() => setMobileNavOpen(true)} />
-        <main className="mx-auto w-full max-w-[1360px] flex-1 p-4 sm:p-6">
+    <WorkbenchProvider value={workbenchValue}>
+      <div className="flex h-screen w-screen overflow-hidden bg-canvas text-ink-primary">
+        <Sidebar mobileOpen={mobileNavOpen} onCloseMobile={closeMobileNav} />
+        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
           <Outlet />
         </main>
       </div>
-    </div>
+    </WorkbenchProvider>
   );
 }

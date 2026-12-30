@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Clapperboard, Tv } from 'lucide-react';
+import { Film, Tv } from 'lucide-react';
 import { fetchAdminBlob } from '../../lib/api-client';
 import { cn } from '../../lib/cn';
 
@@ -55,7 +55,7 @@ export function TmdbCandidatePoster({
     };
   }, [posterProxyUrl]);
 
-  const Icon = mediaType === 'tv' ? Tv : Clapperboard;
+  const Icon = mediaType === 'tv' ? Tv : Film;
 
   if (loading) {
     return (
@@ -74,11 +74,11 @@ export function TmdbCandidatePoster({
       <div
         aria-hidden="true"
         className={cn(
-          'flex h-[66px] w-[44px] shrink-0 items-center justify-center rounded-md border border-border-default bg-surface-subtle text-ink-muted',
+          'flex h-[66px] w-[44px] shrink-0 items-center justify-center rounded-md border border-border-subtle bg-surface-subtle text-ink-disabled',
           className,
         )}
       >
-        <Icon className="h-4 w-4" strokeWidth={1.6} />
+        <Icon className="h-4 w-4" strokeWidth={1.65} />
       </div>
     );
   }

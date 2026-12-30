@@ -1,8 +1,10 @@
+import type { ReactNode } from 'react';
 import { cn } from '../../lib/cn';
 
 export interface SegmentedOption<T extends string> {
   value: T;
-  label: string;
+  label: ReactNode;
+  ariaLabel?: string;
 }
 
 export interface SegmentedControlProps<T extends string> {
@@ -27,7 +29,7 @@ export function SegmentedControl<T extends string>({
       role="tablist"
       aria-label={ariaLabel}
       className={cn(
-        'inline-flex items-center rounded-md border border-border-default bg-surface-subtle p-0.5',
+        'inline-flex items-center rounded-md border border-border-subtle bg-surface-subtle p-0.5',
         className,
       )}
     >
@@ -39,13 +41,14 @@ export function SegmentedControl<T extends string>({
             type="button"
             role="tab"
             aria-selected={active}
+            aria-label={opt.ariaLabel}
             onClick={() => onChange(opt.value)}
             className={cn(
-              'rounded-[5px] font-medium whitespace-nowrap transition-all duration-150',
-              size === 'sm' ? 'h-[26px] px-2.5 text-[12px]' : 'h-[30px] px-3 text-[12.5px]',
+              'inline-flex items-center justify-center rounded-[5px] border font-medium whitespace-nowrap transition-colors duration-150',
+              size === 'sm' ? 'h-[24px] px-2.5 text-[12px]' : 'h-[28px] px-3 text-[12.5px]',
               active
-                ? 'bg-surface-elevated text-ink-primary shadow-sm ring-1 ring-border-default'
-                : 'text-ink-muted hover:text-ink-primary',
+                ? 'border-border-segment-active bg-segment-active text-ink-primary'
+                : 'border-transparent text-ink-muted hover:text-ink-primary',
             )}
           >
             {opt.label}

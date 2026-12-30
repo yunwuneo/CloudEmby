@@ -12,13 +12,13 @@ export interface BadgeProps {
 }
 
 const badgeClasses: Record<BadgeVariant, string> = {
-  neutral: 'bg-status-muted-bg text-status-muted-text border-status-muted-border',
-  accent: 'bg-accent-soft text-accent-text border-accent-border',
-  ok: 'bg-status-ok-bg text-status-ok-text border-status-ok-border',
-  warn: 'bg-status-warn-bg text-status-warn-text border-status-warn-border',
-  info: 'bg-status-info-bg text-status-info-text border-status-info-border',
-  danger: 'bg-status-danger-bg text-status-danger-text border-status-danger-border',
-  mono: 'bg-surface-subtle text-ink-secondary border-border-default font-mono uppercase tracking-[0.02em] text-[11px] leading-[14px] px-1.5 py-0.5 rounded',
+  neutral: 'bg-status-muted-bg text-ink-secondary border-transparent',
+  accent: 'bg-accent-soft text-accent-text border-transparent',
+  ok: 'bg-status-ok-bg text-status-ok-text border-transparent',
+  warn: 'bg-status-warn-bg text-status-warn-text border-transparent',
+  info: 'bg-status-info-bg text-status-info-text border-transparent',
+  danger: 'bg-status-danger-bg text-status-danger-text border-transparent',
+  mono: 'bg-status-muted-bg text-ink-secondary border-transparent font-mono uppercase tracking-[0.02em]',
 };
 
 const dotClasses: Record<BadgeVariant, string> = {
@@ -31,15 +31,18 @@ const dotClasses: Record<BadgeVariant, string> = {
   mono: 'bg-ink-muted',
 };
 
-export function Badge({ variant = 'neutral', dot = false, className, title, children }: BadgeProps) {
+export function Badge({
+  variant = 'neutral',
+  dot = false,
+  className,
+  title,
+  children,
+}: BadgeProps) {
   return (
     <span
       title={title}
       className={cn(
-        'inline-flex shrink-0 items-center gap-1.5 border font-medium whitespace-nowrap',
-        variant === 'mono'
-          ? ''
-          : 'rounded-md px-2 py-0.5 text-[11.5px] leading-[16px]',
+        'inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] leading-[14px] font-medium whitespace-nowrap tabular-nums',
         badgeClasses[variant],
         className,
       )}

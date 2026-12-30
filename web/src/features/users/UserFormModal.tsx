@@ -69,21 +69,26 @@ export function UserFormModal({ open, saving, onClose, onSubmit }: UserFormModal
     <Modal
       open={open}
       onClose={saving ? () => undefined : onClose}
-      title="创建用户"
-      description="该账号可直接用于 Rex / Infuse 登录；仅管理员可访问 Web 控制台。"
+      title="添加成员"
+      description="该账号可用于播放器登录；仅管理员可访问控制台。"
       size="sm"
       footer={
         <>
-          <Button variant="secondary" onClick={onClose} disabled={saving}>
+          <Button variant="ghost" size="sm" onClick={onClose} disabled={saving}>
             取消
           </Button>
-          <Button type="submit" form="create-user-form" variant="primary" loading={saving}>
-            创建用户
+          <Button type="submit" form="create-user-form" variant="primary" size="sm" loading={saving}>
+            添加成员
           </Button>
         </>
       }
     >
-      <form id="create-user-form" noValidate onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
+      <form
+        id="create-user-form"
+        noValidate
+        onSubmit={(e) => void handleSubmit(e)}
+        className="space-y-4"
+      >
         <Input
           label="用户名"
           required
@@ -99,14 +104,14 @@ export function UserFormModal({ open, saving, onClose, onSubmit }: UserFormModal
         />
 
         <div className="space-y-1.5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <label
               htmlFor="create-user-password"
               className="text-[12.5px] font-medium text-ink-secondary"
             >
               密码 <span className="text-status-danger-text">*</span>
             </label>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5">
               {password && (
                 <CopyButton
                   value={password}
@@ -122,10 +127,10 @@ export function UserFormModal({ open, saving, onClose, onSubmit }: UserFormModal
                   setShowPassword(true);
                   setErrors((p) => ({ ...p, password: undefined }));
                 }}
-                className="inline-flex items-center gap-1 text-[11.5px] font-medium text-accent-text hover:underline"
+                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] font-medium text-ink-secondary transition-colors hover:bg-surface-hover hover:text-ink-primary"
               >
-                <Dices className="h-3.5 w-3.5" strokeWidth={1.75} />
-                生成随机密码
+                <Dices className="h-3.5 w-3.5" strokeWidth={1.65} />
+                随机密码
               </button>
             </div>
           </div>
@@ -145,16 +150,16 @@ export function UserFormModal({ open, saving, onClose, onSubmit }: UserFormModal
           />
         </div>
 
-        <div className="space-y-3 border-t border-border-subtle pt-3.5">
+        <div className="space-y-3.5 border-t border-border-subtle pt-4">
           <Switch
             label="管理员权限"
-            description="允许登录本管理控制台并操作网盘、媒体库与用户设置。"
+            description="允许登录控制台并管理网盘、媒体库与成员。"
             checked={isAdmin}
             onChange={setIsAdmin}
           />
           <Switch
             label="立即启用"
-            description="禁用后该账号将无法登录 Emby 客户端及控制台。"
+            description="停用后该成员将无法登录播放器及控制台。"
             checked={isActive}
             onChange={setIsActive}
           />

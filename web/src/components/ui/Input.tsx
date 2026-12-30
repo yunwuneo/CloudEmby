@@ -2,11 +2,14 @@ import { forwardRef, useId, useState, type InputHTMLAttributes, type ReactNode }
 import { Eye, EyeOff } from 'lucide-react';
 import { cn } from '../../lib/cn';
 
-export interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
+export type InputSize = 'sm' | 'md';
+
+export interface InputProps extends Omit<InputHTMLAttributes<HTMLInputElement>, 'size'> {
   label?: string;
   hint?: string;
   error?: string;
   mono?: boolean;
+  size?: InputSize;
   rightSlot?: ReactNode;
   containerClassName?: string;
   showPassword?: boolean;
@@ -19,6 +22,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
     hint,
     error,
     mono,
+    size = 'md',
     rightSlot,
     className,
     containerClassName,
@@ -55,12 +59,13 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
           type={resolvedType}
           aria-invalid={error ? true : undefined}
           className={cn(
-            'h-[36px] w-full rounded-md border bg-surface-subtle px-3 text-[13px] text-ink-primary placeholder:text-ink-muted transition-colors duration-150',
-            'focus:border-accent-border focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-0',
-            'disabled:opacity-60 disabled:text-ink-muted',
+            'w-full rounded-md border bg-surface-subtle text-ink-primary placeholder:text-ink-muted transition-colors duration-150',
+            size === 'sm' ? 'h-[30px] px-2.5 text-[12.5px]' : 'h-[34px] px-3 text-[13px]',
+            'focus:border-border-strong focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-0',
+            'disabled:opacity-55 disabled:text-ink-muted',
             error ? 'border-status-danger-border' : 'border-border-default hover:border-border-strong',
             mono && 'font-mono text-[12px] tabular-nums',
-            (isPassword || rightSlot) && 'pr-10',
+            (isPassword || rightSlot) && (size === 'sm' ? 'pr-8' : 'pr-9'),
             className,
           )}
           {...props}
@@ -77,9 +82,13 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
               }
               onShowPasswordChange?.(next);
             }}
-            className="absolute right-2 inline-flex h-7 w-7 items-center justify-center rounded text-ink-muted hover:text-ink-primary hover:bg-surface-hover transition-colors"
+            className="absolute right-1.5 inline-flex h-6 w-6 items-center justify-center rounded text-ink-muted hover:text-ink-primary hover:bg-surface-hover transition-colors"
           >
-            {showPassword ? <EyeOff className="h-4 w-4" strokeWidth={1.75} /> : <Eye className="h-4 w-4" strokeWidth={1.75} />}
+            {showPassword ? (
+              <EyeOff className="h-3.5 w-3.5" strokeWidth={1.65} />
+            ) : (
+              <Eye className="h-3.5 w-3.5" strokeWidth={1.65} />
+            )}
           </button>
         )}
         {rightSlot && (
@@ -89,7 +98,7 @@ export const Input = forwardRef<HTMLInputElement, InputProps>(function Input(
       {error ? (
         <p className="text-[12px] text-status-danger-text">{error}</p>
       ) : hint ? (
-        <p className="text-[12px] text-ink-muted leading-relaxed">{hint}</p>
+        <p className="text-[12px] text-ink-muted leading-snug">{hint}</p>
       ) : null}
     </div>
   );

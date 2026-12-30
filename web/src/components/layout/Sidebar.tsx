@@ -1,49 +1,47 @@
-import { useRef } from 'react';
-import { NavLink } from 'react-router-dom';
+import { useMemo, useRef } from 'react';
+import { NavLink, useNavigate } from 'react-router-dom';
 import {
   Film,
-  FolderTree,
+  FolderClosed,
   HardDrive,
-  LayoutDashboard,
+  KeyRound,
+  LayoutGrid,
+  Link2,
+  LogOut,
   Settings,
   Users,
   X,
 } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
+import { useAuth } from '../../app/providers';
 import { cn } from '../../lib/cn';
 import { apiRequest } from '../../lib/api-client';
 import { useDialogA11y } from '../../lib/useDialogA11y';
 import type { HealthResponse } from '../../types/admin';
-import { CopyButton } from '../ui/CopyButton';
+import { writeClipboard } from '../ui/CopyButton';
+import { DropdownMenu, type DropdownMenuEntry } from '../ui/DropdownMenu';
+import { StatusDot } from '../ui/StatusDot';
+import { useToast } from '../ui/Toast';
 import { BrandMark } from './BrandMark';
+import { ThemeToggle } from './ThemeToggle';
 
-interface NavGroup {
+interface NavItem {
+  to: string;
   label: string;
-  items: {
-    to: string;
-    label: string;
-    end?: boolean;
-    icon: typeof LayoutDashboard;
-  }[];
+  end?: boolean;
+  icon: typeof LayoutGrid;
 }
 
-const NAV_GROUPS: NavGroup[] = [
-  {
-    label: '核心运维',
-    items: [
-      { to: '/', label: '总览仪表盘', end: true, icon: LayoutDashboard },
-      { to: '/drives', label: '网盘管理', icon: HardDrive },
-      { to: '/libraries', label: '媒体库与挂载', icon: FolderTree },
-      { to: '/media', label: '片库检视', icon: Film },
-    ],
-  },
-  {
-    label: '访问与系统',
-    items: [
-      { to: '/users', label: '用户与设备', icon: Users },
-      { to: '/settings', label: '系统设置', icon: Settings },
-    ],
-  },
+const PRIMARY_NAV: NavItem[] = [
+  { to: '/', label: '概览', end: true, icon: LayoutGrid },
+  { to: '/drives', label: '网盘', icon: HardDrive },
+  { to: '/libraries', label: '媒体库', icon: FolderClosed },
+  { to: '/media', label: '片库', icon: Film },
+];
+
+const SECONDARY_NAV: NavItem[] = [
+  { to: '/users', label: '成员', icon: Users },
+  { to: '/settings', label: '设置', icon: Settings },
 ];
 
 interface SidebarProps {
@@ -51,7 +49,50 @@ interface SidebarProps {
   onCloseMobile: () => void;
 }
 
+function SidebarNavItem({
+  item,
+  onNavigate,
+}: {
+  item: NavItem;
+  onNavigate: () => void;
+}) {
+  const Icon = item.icon;
+  return (
+    <NavLink
+      to={item.to}
+      end={item.end}
+      onClick={onNavigate}
+      className={({ isActive }) =>
+        cn(
+          'group flex h-[32px] items-center gap-2.5 rounded-md px-2.5 text-[13px] transition-colors duration-120',
+          isActive
+            ? 'bg-surface-active font-medium text-ink-primary'
+            : 'font-normal text-ink-secondary hover:bg-surface-hover hover:text-ink-primary',
+        )
+      }
+    >
+      {({ isActive }) => (
+        <>
+          <Icon
+            className={cn(
+              'h-4 w-4 shrink-0 transition-colors',
+              isActive
+                ? 'text-accent-text'
+                : 'text-ink-muted group-hover:text-ink-secondary',
+            )}
+            strokeWidth={1.65}
+          />
+          <span className="truncate">{item.label}</span>
+        </>
+      )}
+    </NavLink>
+  );
+}
+
 export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
+  const navigate = useNavigate();
+  const { user, logout } = useAuth();
+  const toast = useToast();
   const mobilePanelRef = useRef<HTMLElement>(null);
   const { titleId: mobileTitleId } = useDialogA11y({
     open: mobileOpen,
@@ -59,109 +100,153 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
     panelRef: mobilePanelRef,
   });
 
-  const { data: health } = useQuery({
+  const { data: health, isError, isLoading } = useQuery({
     queryKey: ['health'],
     queryFn: () => apiRequest<HealthResponse>('/health', { auth: false }),
     refetchInterval: 30_000,
     staleTime: 15_000,
   });
 
-  const version = health?.version ?? '0.1.0';
-  const embyUrl =
-    typeof window !== 'undefined' ? `${window.location.origin}/emby` : '/emby';
+  const healthy = !isError && health?.status === 'ok';
+  const username = user?.username ?? 'admin';
+  const initial = username.charAt(0).toUpperCase() || 'A';
+
+  const accountMenuItems = useMemo<DropdownMenuEntry[]>(
+    () => [
+      {
+        type: 'header',
+        label: username,
+        description: '管理员',
+      },
+      { type: 'divider' },
+      {
+        id: 'copy-emby-url',
+        label: '复制播放器地址',
+        icon: <Link2 className="h-3.5 w-3.5" strokeWidth={1.65} />,
+        onSelect: () => {
+          const url = `${window.location.origin}/emby`;
+          void writeClipboard(url).then((ok) => {
+            if (ok) toast.success('已复制播放器地址');
+            else toast.error('复制失败', '请手动复制播放器地址');
+          });
+        },
+      },
+      {
+        id: 'change-password',
+        label: '修改密码',
+        icon: <KeyRound className="h-3.5 w-3.5" strokeWidth={1.65} />,
+        onSelect: () => {
+          onCloseMobile();
+          navigate('/users');
+        },
+      },
+      { type: 'divider' },
+      {
+        id: 'logout',
+        label: '退出登录',
+        icon: <LogOut className="h-3.5 w-3.5" strokeWidth={1.65} />,
+        danger: true,
+        onSelect: () => {
+          onCloseMobile();
+          void logout().then(() => {
+            toast.info('已退出登录');
+            navigate('/login', { replace: true });
+          });
+        },
+      },
+    ],
+    [username, toast, navigate, logout, onCloseMobile],
+  );
+
+  const renderHealthDot = () => {
+    if (isLoading) {
+      return <StatusDot tone="muted" title="正在检测服务状态" />;
+    }
+    if (healthy) {
+      return (
+        <StatusDot
+          tone="ok"
+          title={`运行正常${health?.version ? ` · v${health.version}` : ''}`}
+        />
+      );
+    }
+    return (
+      <StatusDot
+        tone="danger"
+        label="离线"
+        title="无法连接服务端"
+        labelClassName="text-[11.5px] font-medium"
+      />
+    );
+  };
 
   const content = (
-    <div className="flex h-full flex-col bg-sidebar border-r border-border-subtle">
+    <div className="flex h-full flex-col border-r border-border-subtle bg-sidebar">
       {/* Brand header */}
-      <div className="flex h-[56px] items-center justify-between gap-2 border-b border-border-subtle px-4 shrink-0">
+      <div className="flex h-[52px] shrink-0 items-center justify-between gap-2 px-4">
         <NavLink
           to="/"
           end
           onClick={onCloseMobile}
-          className="flex min-w-0 items-center gap-2.5 text-ink-primary"
+          className="flex min-w-0 items-center gap-2 text-ink-primary"
         >
-          <BrandMark />
-          <span className="truncate text-[15px] font-semibold tracking-[-0.015em]">
+          <BrandMark className="h-5 w-5" />
+          <span className="truncate text-[14px] leading-[20px] font-semibold tracking-[-0.02em]">
             CloudEmby
           </span>
-          <span className="rounded border border-border-default bg-surface-subtle px-1.5 py-0.5 font-mono text-[10.5px] leading-none text-ink-muted tabular-nums">
-            v{version}
-          </span>
         </NavLink>
-        <button
-          type="button"
-          onClick={onCloseMobile}
-          aria-label="关闭导航菜单"
-          title="关闭导航菜单"
-          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-ink-muted hover:bg-surface-hover hover:text-ink-primary lg:hidden"
-        >
-          <X className="h-4 w-4" strokeWidth={1.75} />
-        </button>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {renderHealthDot()}
+          <button
+            type="button"
+            onClick={onCloseMobile}
+            aria-label="关闭导航菜单"
+            title="关闭导航菜单"
+            className="ml-1 inline-flex h-7 w-7 items-center justify-center rounded-md text-ink-muted hover:bg-surface-hover hover:text-ink-primary md:hidden"
+          >
+            <X className="h-4 w-4" strokeWidth={1.65} />
+          </button>
+        </div>
       </div>
 
-      {/* Navigation groups */}
-      <nav aria-label="主导航" className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
-        {NAV_GROUPS.map((group) => (
-          <div key={group.label} className="space-y-1">
-            <div className="px-2.5 pb-1 text-[11.5px] font-medium tracking-[0.04em] text-ink-muted">
-              {group.label}
-            </div>
-            {group.items.map((item) => {
-              const Icon = item.icon;
-              return (
-                <NavLink
-                  key={item.to}
-                  to={item.to}
-                  end={item.end}
-                  onClick={onCloseMobile}
-                  className={({ isActive }) =>
-                    cn(
-                      'group relative flex h-[36px] items-center gap-2.5 rounded-md px-2.5 text-[13.5px] transition-colors duration-150',
-                      isActive
-                        ? 'bg-accent-soft font-medium text-ink-primary'
-                        : 'font-normal text-ink-secondary hover:bg-surface-hover hover:text-ink-primary',
-                    )
-                  }
-                >
-                  {({ isActive }) => (
-                    <>
-                      {isActive && (
-                        <span
-                          aria-hidden="true"
-                          className="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-full bg-accent"
-                        />
-                      )}
-                      <Icon
-                        className={cn(
-                          'h-4 w-4 shrink-0 transition-colors',
-                          isActive ? 'text-accent-text' : 'text-ink-muted group-hover:text-ink-secondary',
-                        )}
-                        strokeWidth={1.75}
-                      />
-                      <span className="truncate">{item.label}</span>
-                    </>
-                  )}
-                </NavLink>
-              );
-            })}
-          </div>
-        ))}
+      {/* Navigation list (zero group labels, single 1px divider) */}
+      <nav aria-label="主导航" className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2">
+        <div className="space-y-0.5">
+          {PRIMARY_NAV.map((item) => (
+            <SidebarNavItem key={item.to} item={item} onNavigate={onCloseMobile} />
+          ))}
+        </div>
+
+        <div className="mx-2 my-2.5 h-px bg-border-subtle" role="separator" />
+
+        <div className="space-y-0.5">
+          {SECONDARY_NAV.map((item) => (
+            <SidebarNavItem key={item.to} item={item} onNavigate={onCloseMobile} />
+          ))}
+        </div>
       </nav>
 
-      {/* Bottom Emby endpoint slot */}
-      <div className="border-t border-border-subtle p-3 shrink-0">
-        <div className="flex items-center justify-between gap-2 rounded-lg border border-border-default bg-surface-subtle px-3 py-2">
-          <div className="min-w-0">
-            <div className="text-[11px] font-medium text-ink-muted">Emby 直连入口</div>
-            <div className="truncate font-mono text-[12px] text-ink-secondary">/emby</div>
-          </div>
-          <CopyButton
-            value={embyUrl}
-            ariaLabel="复制 Emby 完整服务地址"
-            size="xs"
-            variant="ghost"
-          />
-        </div>
+      {/* Bottom account & theme bar */}
+      <div className="flex h-[52px] shrink-0 items-center justify-between gap-1 border-t border-border-subtle px-3">
+        <DropdownMenu
+          items={accountMenuItems}
+          side="top"
+          align="start"
+          triggerAriaLabel="账号菜单"
+          triggerClassName="flex min-w-0 flex-1 h-8 items-center justify-start gap-2 rounded-md px-1.5 hover:bg-surface-hover"
+          trigger={
+            <>
+              <span className="inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full bg-surface-active text-[11px] font-medium text-ink-primary">
+                {initial}
+              </span>
+              <span className="truncate text-[12.5px] font-medium text-ink-secondary">
+                {username}
+              </span>
+            </>
+          }
+        />
+        <ThemeToggle />
       </div>
     </div>
   );
@@ -169,14 +254,14 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
   return (
     <>
       {/* Desktop fixed sidebar */}
-      <aside className="hidden lg:fixed lg:inset-y-0 lg:left-0 lg:z-30 lg:block lg:w-[228px]">
+      <aside className="hidden h-full w-[212px] shrink-0 md:flex md:flex-col">
         {content}
       </aside>
 
-      {/* Mobile drawer */}
+      {/* Mobile slide-over drawer */}
       {mobileOpen && (
         <div
-          className="fixed inset-0 z-40 flex lg:hidden"
+          className="fixed inset-0 z-40 flex md:hidden"
           role="dialog"
           aria-modal="true"
           aria-labelledby={mobileTitleId}
@@ -189,7 +274,7 @@ export function Sidebar({ mobileOpen, onCloseMobile }: SidebarProps) {
           <aside
             ref={mobilePanelRef}
             tabIndex={-1}
-            className="relative z-10 h-full w-[240px] max-w-[80vw] shadow-lg focus:outline-none"
+            className="animate-drawer-in-left relative z-10 h-full w-[236px] max-w-[82vw] shadow-panel focus:outline-none"
           >
             <h2 id={mobileTitleId} className="sr-only">
               导航菜单
