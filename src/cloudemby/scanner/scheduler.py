@@ -167,7 +167,7 @@ class ScanScheduler:
                     return cached
                 result = False
                 if (
-                    drive.provider_type.lower() == "115_open"
+                    drive.provider_type.lower() in {"115_open", "baidu_netdisk"}
                     and self._cipher is not None
                     and drive.encrypted_credentials
                 ):

@@ -69,6 +69,7 @@ class DashboardDriveItem(BaseModel):
     base_url: str
     app_id_mask: str | None = None
     auth_status: Literal["authorized", "expiring_soon", "reauth_required"] | None = None
+    stream_mode: Literal["proxy", "redirect"] | None = None
     is_enabled: bool
     rate_limit_qps: float
     mount_count: int
@@ -106,6 +107,18 @@ class DashboardResponse(BaseModel):
 # ── 3. Drives ─────────────────────────────────────────────────────────────────
 
 
+DriveProviderType = Literal["mock", "openlist", "115_open", "baidu_netdisk"]
+DriveAuthMode = Literal[
+    "token",
+    "password",
+    "mock",
+    "pkce_oauth",
+    "baidu_device_oauth",
+    "baidu_token",
+]
+BaiduStreamMode = Literal["proxy", "redirect"]
+
+
 class DriveItem(BaseModel):
     id: str
     name: str
@@ -119,6 +132,7 @@ class DriveItem(BaseModel):
     auth_status: Literal["authorized", "expiring_soon", "reauth_required"] | None = None
     token_expires_at: str | None = None
     username_hint: str | None = None
+    stream_mode: BaiduStreamMode | None = None
     rate_limit_qps: float
     is_enabled: bool
     mount_count: int
@@ -132,26 +146,36 @@ class DriveListResponse(BaseModel):
 
 class DriveCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=128)
-    provider_type: Literal["mock", "openlist", "115_open"]
+    provider_type: DriveProviderType
     base_url: str = ""
     public_base_url: str | None = None
-    auth_mode: Literal["token", "password", "mock", "pkce_oauth"] = "token"
+    auth_mode: DriveAuthMode = "token"
     token: str | None = None
     username: str | None = None
     password: str | None = None
+    app_key: str | None = None
+    secret_key: str | None = None
+    access_token: str | None = None
+    refresh_token: str | None = None
+    stream_mode: BaiduStreamMode | None = None
     rate_limit_qps: float = Field(default=2.0, ge=0.5, le=50.0)
     is_enabled: bool = True
 
 
 class DriveUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
-    provider_type: Literal["mock", "openlist", "115_open"] | None = None
+    provider_type: DriveProviderType | None = None
     base_url: str | None = None
     public_base_url: str | None = None
-    auth_mode: Literal["token", "password", "mock", "pkce_oauth"] | None = None
+    auth_mode: DriveAuthMode | None = None
     token: str | None = None
     username: str | None = None
     password: str | None = None
+    app_key: str | None = None
+    secret_key: str | None = None
+    access_token: str | None = None
+    refresh_token: str | None = None
+    stream_mode: BaiduStreamMode | None = None
     rate_limit_qps: float | None = Field(default=None, ge=0.5, le=50.0)
     is_enabled: bool | None = None
 
@@ -186,15 +210,54 @@ class Drive115AuthStatusResponse(BaseModel):
     drive: DriveItem | None = None
 
 
+class BaiduAuthStartRequest(BaseModel):
+    drive_id: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    app_key: str | None = Field(default=None, max_length=128)
+    secret_key: str | None = Field(default=None, max_length=256)
+    rate_limit_qps: float | None = Field(default=None, ge=0.5, le=5.0)
+    stream_mode: BaiduStreamMode | None = None
+
+
+class BaiduAuthStartResponse(BaseModel):
+    session_id: str
+    mode: Literal["create", "reauth"]
+    qr_image_data_url: str
+    user_code: str
+    verification_url: str
+    expires_at: str
+    poll_interval_ms: int
+
+
+class BaiduAuthStatusResponse(BaseModel):
+    session_id: str
+    status: Literal[
+        "waiting",
+        "authorized",
+        "expired",
+        "canceled",
+        "failed",
+    ]
+    message: str
+    expires_at: str
+    poll_interval_ms: int | None = None
+    drive: DriveItem | None = None
+
+
 class DriveTestRequest(BaseModel):
     drive_id: str | None = None
-    provider_type: Literal["mock", "openlist", "115_open"] | None = None
+    provider_type: DriveProviderType | None = None
     base_url: str | None = None
     public_base_url: str | None = None
-    auth_mode: Literal["token", "password", "mock"] | None = None
+    auth_mode: DriveAuthMode | None = None
     token: str | None = None
     username: str | None = None
     password: str | None = None
+    app_key: str | None = None
+    secret_key: str | None = None
+    access_token: str | None = None
+    refresh_token: str | None = None
+    stream_mode: BaiduStreamMode | None = None
 
 
 class DriveTestResponse(BaseModel):

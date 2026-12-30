@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cloudemby.core.security import CredentialCipher
 from cloudemby.emby.auth import EmbyAuthContext, get_db, require_emby_auth
 from cloudemby.emby.mapper import get_system_settings_map
 from cloudemby.emby.routers._helpers import resolve_authorized_user_id, serialize_media_items
@@ -20,12 +21,17 @@ def _get_media_service(request: Request) -> MediaQueryService:
     return request.app.state.media_service
 
 
+def _get_cipher(request: Request) -> CredentialCipher:
+    return request.app.state.cipher
+
+
 @router.get("/Shows/NextUp")
 async def shows_next_up(
     query: EmbyQueryParams = Depends(get_emby_query),
     auth: EmbyAuthContext = Depends(require_emby_auth),
     session: AsyncSession = Depends(get_db),
     media_service: MediaQueryService = Depends(_get_media_service),
+    cipher: CredentialCipher = Depends(_get_cipher),
 ) -> dict[str, Any]:
     user_id_param = query.get("userid")
     effective_user_id = (
@@ -50,6 +56,7 @@ async def shows_next_up(
         user_id=effective_user_id,
         server_id=cfg.get("server_id", ""),
         token=auth.raw_token,
+        cipher=cipher,
     )
     return {"Items": dtos, "TotalRecordCount": len(dtos), "StartIndex": 0}
 
@@ -61,6 +68,7 @@ async def user_section_next_up(
     auth: EmbyAuthContext = Depends(require_emby_auth),
     session: AsyncSession = Depends(get_db),
     media_service: MediaQueryService = Depends(_get_media_service),
+    cipher: CredentialCipher = Depends(_get_cipher),
 ) -> dict[str, Any]:
     effective_user_id = resolve_authorized_user_id(user_id, auth)
     parent_id = query.get("parentid")
@@ -79,6 +87,7 @@ async def user_section_next_up(
         user_id=effective_user_id,
         server_id=cfg.get("server_id", ""),
         token=auth.raw_token,
+        cipher=cipher,
     )
     return {"Items": dtos, "TotalRecordCount": len(dtos), "StartIndex": 0}
 
@@ -116,6 +125,7 @@ async def show_episodes(
     auth: EmbyAuthContext = Depends(require_emby_auth),
     session: AsyncSession = Depends(get_db),
     media_service: MediaQueryService = Depends(_get_media_service),
+    cipher: CredentialCipher = Depends(_get_cipher),
 ) -> dict[str, Any]:
     user_id_param = query.get("userid")
     effective_user_id = (
@@ -146,5 +156,6 @@ async def show_episodes(
         user_id=effective_user_id,
         server_id=cfg.get("server_id", ""),
         token=auth.raw_token,
+        cipher=cipher,
     )
     return {"Items": dtos, "TotalRecordCount": total, "StartIndex": start_index}

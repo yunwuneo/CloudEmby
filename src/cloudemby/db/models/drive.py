@@ -25,7 +25,7 @@ class DriveAccount(Base, UUID32PrimaryKeyMixin, TimestampMixin):
     __tablename__ = "drive_accounts"
     __table_args__ = (
         CheckConstraint(
-            "provider_type IN ('mock', 'openlist', '115_open')",
+            "provider_type IN ('mock', 'openlist', '115_open', 'baidu_netdisk')",
             name="provider_type_valid",
         ),
     )

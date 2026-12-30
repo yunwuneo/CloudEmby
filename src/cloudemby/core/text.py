@@ -3,15 +3,29 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import posixpath
 import re
+import socket
 import unicodedata
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 _NON_WORD_RE = re.compile(r"[^\w\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
 _MULTI_SPACE_RE = re.compile(r"\s+")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _ALLOWED_HTTP_SCHEMES = frozenset({"http", "https"})
+_BLOCKED_SSRF_HOSTS = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "ip6-localhost",
+        "ip6-loopback",
+        "metadata",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata.azure.internal",
+    }
+)
 
 
 def validate_http_url(url: str) -> str:
@@ -35,6 +49,73 @@ def validate_http_url(url: str) -> str:
     # Trigger port validation if a port is specified
     _ = parts.port
     return cleaned
+
+
+def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None and _is_disallowed_ip(
+        ip.ipv4_mapped
+    ):
+        return True
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+        or not ip.is_global
+    )
+
+
+def validate_public_http_url(url: str, *, require_https: bool = False) -> str:
+    """Validate http(s) URL and reject private/loopback/link-local/metadata IPs."""
+    cleaned = validate_http_url(url)
+    parts = urlsplit(cleaned)
+    if require_https and parts.scheme.lower() != "https":
+        raise ValueError(f"URL scheme must be https, got {parts.scheme.lower()!r}")
+
+    host = (parts.hostname or "").strip().lower().rstrip(".")
+    host_no_zone = host.split("%", 1)[0]
+    if (
+        not host_no_zone
+        or host_no_zone in _BLOCKED_SSRF_HOSTS
+        or host_no_zone.endswith((".localhost", ".internal"))
+    ):
+        raise ValueError(f"URL targets disallowed local/metadata host: {host!r}")
+
+    try:
+        ip_obj = ipaddress.ip_address(host_no_zone)
+    except ValueError:
+        ip_obj = None
+
+    if ip_obj is not None:
+        if _is_disallowed_ip(ip_obj):
+            raise ValueError(f"URL targets disallowed IP address: {host!r}")
+    else:
+        # Reject shorthand/octal/hex/decimal IPv4 literals (e.g. 127.1, 0x7f000001) without DNS
+        try:
+            packed = socket.inet_aton(host_no_zone)
+        except OSError:
+            packed = None
+        if packed is not None and _is_disallowed_ip(ipaddress.IPv4Address(packed)):
+            raise ValueError(f"URL targets disallowed IPv4 literal: {host!r}")
+
+    return cleaned
+
+
+def url_has_query_param(url: str, key: str) -> bool:
+    """Return True if `url` query string contains `key` (case-insensitive)."""
+    target = key.lower()
+    parts = urlsplit(url)
+    return any(k.lower() == target for k, _ in parse_qsl(parts.query, keep_blank_values=True))
+
+
+def is_domain_suffix(hostname: str | None, suffixes: tuple[str, ...]) -> bool:
+    """Return True if `hostname` equals or is a subdomain of any suffix in `suffixes`."""
+    host = (hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    return any(host == suffix or host.endswith(f".{suffix}") for suffix in suffixes)
 
 
 def sha256_hex(value: str) -> str:

@@ -64,6 +64,7 @@ export interface DashboardDriveSummary {
   base_url: string;
   app_id_mask: string | null;
   auth_status: DriveAuthStatus | null;
+  stream_mode: BaiduStreamMode | null;
   is_enabled: boolean;
   rate_limit_qps: number;
   mount_count: number;
@@ -106,12 +107,25 @@ export interface DashboardResponse {
 }
 
 // Drives
-export type DriveProviderType = 'mock' | 'openlist' | '115_open';
-export type DriveAuthMode = 'mock' | 'token' | 'password' | 'pkce_oauth';
+export type DriveProviderType = 'mock' | 'openlist' | '115_open' | 'baidu_netdisk';
+export type DriveAuthMode =
+  | 'mock'
+  | 'token'
+  | 'password'
+  | 'pkce_oauth'
+  | 'baidu_device_oauth'
+  | 'baidu_token';
 export type DriveAuthStatus = 'authorized' | 'expiring_soon' | 'reauth_required';
+export type BaiduStreamMode = 'proxy' | 'redirect';
 export type Drive115AuthPollStatus =
   | 'waiting'
   | 'scanned'
+  | 'authorized'
+  | 'expired'
+  | 'canceled'
+  | 'failed';
+export type DriveBaiduAuthPollStatus =
+  | 'waiting'
   | 'authorized'
   | 'expired'
   | 'canceled'
@@ -128,6 +142,7 @@ export interface DriveItem {
   credential_mask: string;
   app_id_mask: string | null;
   auth_status: DriveAuthStatus | null;
+  stream_mode: BaiduStreamMode | null;
   token_expires_at: string | null;
   username_hint: string | null;
   rate_limit_qps: number;
@@ -160,19 +175,52 @@ export interface Drive115AuthStatusResponse {
   drive: DriveItem | null;
 }
 
+export interface DriveBaiduAuthStartRequest {
+  drive_id?: string | null;
+  name?: string;
+  app_key?: string;
+  secret_key?: string;
+  rate_limit_qps?: number;
+  stream_mode?: BaiduStreamMode;
+}
+
+export interface DriveBaiduAuthStartResponse {
+  session_id: string;
+  mode: 'create' | 'reauth';
+  qr_image_data_url: string;
+  user_code: string;
+  verification_url: string;
+  expires_at: string;
+  poll_interval_ms: number;
+}
+
+export interface DriveBaiduAuthStatusResponse {
+  session_id: string;
+  status: DriveBaiduAuthPollStatus;
+  message: string;
+  expires_at: string;
+  poll_interval_ms?: number | null;
+  drive: DriveItem | null;
+}
+
 export interface DriveListResponse {
   items: DriveItem[];
 }
 
 export interface DriveCreateRequest {
   name: string;
-  provider_type: 'openlist';
-  base_url: string;
+  provider_type: 'openlist' | 'baidu_netdisk';
+  base_url?: string;
   public_base_url?: string | null;
-  auth_mode: 'token' | 'password';
+  auth_mode: 'token' | 'password' | 'baidu_token';
   token?: string | null;
   username?: string | null;
   password?: string | null;
+  access_token?: string | null;
+  refresh_token?: string | null;
+  app_key?: string | null;
+  secret_key?: string | null;
+  stream_mode?: BaiduStreamMode | null;
   rate_limit_qps: number;
   is_enabled: boolean;
 }
@@ -186,6 +234,11 @@ export interface DriveUpdateRequest {
   token?: string | null;
   username?: string | null;
   password?: string | null;
+  access_token?: string | null;
+  refresh_token?: string | null;
+  app_key?: string | null;
+  secret_key?: string | null;
+  stream_mode?: BaiduStreamMode | null;
   rate_limit_qps?: number;
   is_enabled?: boolean;
 }
@@ -193,12 +246,17 @@ export interface DriveUpdateRequest {
 export interface DriveTestRequest {
   drive_id?: string;
   provider_type: DriveProviderType;
-  base_url: string;
+  base_url?: string;
   public_base_url?: string | null;
-  auth_mode: 'mock' | 'token' | 'password';
+  auth_mode?: DriveAuthMode;
   token?: string | null;
   username?: string | null;
   password?: string | null;
+  access_token?: string | null;
+  refresh_token?: string | null;
+  app_key?: string | null;
+  secret_key?: string | null;
+  stream_mode?: BaiduStreamMode | null;
 }
 
 export interface DriveTestResponse {

@@ -337,8 +337,12 @@ async def test_console_static_spa_routing_and_missing_asset_404(
 def test_frontend_types_match_backend_openapi_contract(app: FastAPI) -> None:
     """Lock down key frontend TypeScript literal enums & nullability vs backend schemas."""
     ts_types = (PROJECT_ROOT / "web" / "src" / "types" / "admin.ts").read_text(encoding="utf-8")
-    assert "export type DriveProviderType = 'mock' | 'openlist' | '115_open';" in ts_types
-    assert "export type DriveAuthMode = 'mock' | 'token' | 'password' | 'pkce_oauth';" in ts_types
+    assert (
+        "export type DriveProviderType = 'mock' | 'openlist' | '115_open' | 'baidu_netdisk';"
+        in ts_types
+    )
+    assert "'baidu_device_oauth'" in ts_types
+    assert "'baidu_token'" in ts_types
     assert "library_mount_id: string | null;" in ts_types
     assert "client_name: string | null;" in ts_types
     assert "device_name: string | null;" in ts_types
@@ -361,6 +365,9 @@ def test_frontend_types_match_backend_openapi_contract(app: FastAPI) -> None:
         "/api/admin/drives/115/auth/start",
         "/api/admin/drives/115/auth/sessions/{session_id}/status",
         "/api/admin/drives/115/auth/sessions/{session_id}",
+        "/api/admin/drives/baidu/auth/start",
+        "/api/admin/drives/baidu/auth/sessions/{session_id}/status",
+        "/api/admin/drives/baidu/auth/sessions/{session_id}",
         "/api/admin/libraries",
         "/api/admin/libraries/{library_id}",
         "/api/admin/libraries/{library_id}/mounts",

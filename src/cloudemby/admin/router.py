@@ -30,6 +30,10 @@ from cloudemby.admin.schemas import (
     AdminLoginResponse,
     AuthInfoResponse,
     AuthUserSummary,
+    BaiduAuthStartRequest,
+    BaiduAuthStartResponse,
+    BaiduAuthStatusResponse,
+    BaiduStreamMode,
     BrowseEntry,
     DashboardCache,
     DashboardCounts,
@@ -95,6 +99,14 @@ from cloudemby.db.models.play_state import UserPlayState
 from cloudemby.db.models.scan import ScanTask
 from cloudemby.db.models.system import SystemSetting
 from cloudemby.db.models.user import User, UserToken
+from cloudemby.providers.baidu import (
+    BAIDU_PAN_BASE,
+    BaiduNetdiskProvider,
+    BaiduOAuthError,
+    BaiduOAuthManager,
+    build_baidu_drive_summary,
+    normalize_baidu_stream_mode,
+)
 from cloudemby.providers.base import CloudDriveProvider, DriveDirRef, DriveError
 from cloudemby.providers.drive115 import (
     Drive115OAuthError,
@@ -118,7 +130,7 @@ from cloudemby.services.playback import PlaybackService
 logger = logging.getLogger(__name__)
 admin_router = APIRouter(prefix="/api/admin", tags=["admin"])
 
-_115_APP_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_115_APP_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _VALID_SCAN_INTERVALS = frozenset({0, 15, 30, 60, 360, 1440})
 
 _RESOLUTION_RANK = {
@@ -222,6 +234,9 @@ def _serialize_drive(
     ptype = account.provider_type.lower()
     if ptype == "115_open":
         summary = build_115_drive_summary(account, cipher, mount_count=mount_count)
+        return DriveItem(**summary)
+    if ptype == "baidu_netdisk":
+        summary = build_baidu_drive_summary(account, cipher, mount_count=mount_count)
         return DriveItem(**summary)
 
     creds = _decrypt_creds_safe(cipher, account.encrypted_credentials)
@@ -501,10 +516,16 @@ async def get_dashboard(
     for d in drives:
         app_id_mask: str | None = None
         auth_status: Any = None
+        stream_mode: BaiduStreamMode | None = None
         if d.provider_type.lower() == "115_open":
             summary = build_115_drive_summary(d, cipher, mount_count=mount_counts.get(d.id, 0))
             app_id_mask = summary["app_id_mask"]
             auth_status = summary["auth_status"]
+        elif d.provider_type.lower() == "baidu_netdisk":
+            summary = build_baidu_drive_summary(d, cipher, mount_count=mount_counts.get(d.id, 0))
+            app_id_mask = summary["app_id_mask"]
+            auth_status = summary["auth_status"]
+            stream_mode = summary["stream_mode"]
         drive_items.append(
             DashboardDriveItem(
                 id=d.id,
@@ -513,6 +534,7 @@ async def get_dashboard(
                 base_url=d.base_url,
                 app_id_mask=app_id_mask,
                 auth_status=auth_status,
+                stream_mode=stream_mode,
                 is_enabled=d.is_enabled,
                 rate_limit_qps=d.rate_limit_qps,
                 mount_count=mount_counts.get(d.id, 0),
@@ -635,6 +657,56 @@ async def create_drive(
     elif ptype == "mock":
         base_url = base_url or "mock://local"
         creds = {"mock_stream_url": mock_url}
+    elif ptype == "baidu_netdisk":
+        if not (0.5 <= payload.rate_limit_qps <= 5.0):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="百度网盘限流阈值必须在 0.5–5.0 QPS 之间",
+            )
+        if payload.auth_mode == "baidu_device_oauth":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="百度网盘扫码授权请通过 /api/admin/drives/baidu/auth/start 创建",
+            )
+        if payload.auth_mode not in {"baidu_token", "token"}:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="百度网盘直连模式仅支持 auth_mode='baidu_token'",
+            )
+        access_token = (payload.access_token or payload.token or "").strip()
+        refresh_token = (payload.refresh_token or "").strip()
+        app_key = (payload.app_key or "").strip()
+        secret_key = (payload.secret_key or "").strip()
+        if app_key and not _115_APP_ID_RE.fullmatch(app_key):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="百度网盘 AppKey 仅允许字母、数字、下划线与短横线（1–128 位）",
+            )
+        if refresh_token and (not app_key or not secret_key):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="使用 refresh_token 时必须同时提供 app_key 与 secret_key",
+            )
+        if not access_token and not (refresh_token and app_key and secret_key):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "百度网盘直连模式必须提供 access_token，"
+                    "或同时提供 refresh_token、app_key 与 secret_key"
+                ),
+            )
+        base_url = BAIDU_PAN_BASE
+        public_base_url = None
+        creds = {
+            "auth_mode": "baidu_token",
+            "client_id": app_key,
+            "client_secret": secret_key,
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "expires_at": None,
+            "auth_status": "authorized",
+            "stream_mode": normalize_baidu_stream_mode(payload.stream_mode),
+        }
     else:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -700,6 +772,113 @@ async def update_drive(
         await session.commit()
         await session.refresh(account)
         refresh_drive_runtime_state(drive_id, rate_limit_qps=account.rate_limit_qps)
+        playback_service.invalidate_drive_account(drive_id)
+        mount_count = int(
+            await session.scalar(
+                select(func.count(LibraryMount.id)).where(
+                    LibraryMount.drive_account_id == drive_id
+                )
+            )
+            or 0
+        )
+        return _serialize_drive(account, cipher, mount_count=mount_count)
+
+    if target_ptype == "baidu_netdisk":
+        if payload.name is not None:
+            cleaned_name = payload.name.strip()
+            if not cleaned_name:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="网盘名称不能为空",
+                )
+            account.name = cleaned_name
+        if payload.rate_limit_qps is not None:
+            if not (0.5 <= payload.rate_limit_qps <= 5.0):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="百度网盘限流阈值必须在 0.5–5.0 QPS 之间",
+                )
+            account.rate_limit_qps = payload.rate_limit_qps
+        if payload.is_enabled is not None:
+            account.is_enabled = payload.is_enabled
+
+        raw_app_key = (payload.app_key or "").strip()
+        if raw_app_key and not _115_APP_ID_RE.fullmatch(raw_app_key):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="百度网盘 AppKey 仅允许字母、数字、下划线与短横线（1–128 位）",
+            )
+        raw_secret_key = (payload.secret_key or "").strip()
+        new_app_key = raw_app_key or str(existing_creds.get("client_id") or "").strip()
+        new_secret_key = raw_secret_key or str(existing_creds.get("client_secret") or "").strip()
+        raw_access = (payload.access_token or payload.token or "").strip()
+        raw_refresh = (payload.refresh_token or "").strip()
+        has_token_update = bool(raw_access or raw_refresh)
+        has_cred_update = bool(raw_access or raw_refresh or raw_app_key or raw_secret_key)
+        existing_has_tokens = bool(
+            str(existing_creds.get("access_token") or "").strip()
+            or str(existing_creds.get("refresh_token") or "").strip()
+        )
+        is_reauth_required = (
+            str(existing_creds.get("auth_status") or "").strip() == "reauth_required"
+            or not existing_has_tokens
+        )
+
+        if is_reauth_required and not has_token_update:
+            new_access = ""
+            new_refresh = ""
+            new_auth_status = "reauth_required"
+            new_expires_at = existing_creds.get("expires_at")
+        else:
+            new_access = raw_access or str(existing_creds.get("access_token") or "").strip()
+            new_refresh = raw_refresh or str(existing_creds.get("refresh_token") or "").strip()
+            if new_refresh and (not new_app_key or not new_secret_key):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="使用 refresh_token 时必须同时提供 app_key 与 secret_key",
+                )
+            if not new_access and not new_refresh:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="百度网盘凭证不能为空",
+                )
+            if has_token_update:
+                new_auth_status = "authorized"
+                new_expires_at = (
+                    None if (raw_access or not new_access) else existing_creds.get("expires_at")
+                )
+            else:
+                new_auth_status = str(existing_creds.get("auth_status") or "authorized")
+                new_expires_at = existing_creds.get("expires_at")
+
+        new_stream_mode = normalize_baidu_stream_mode(
+            payload.stream_mode
+            if payload.stream_mode is not None
+            else existing_creds.get("stream_mode")
+        )
+        new_auth_mode = (
+            payload.auth_mode
+            if payload.auth_mode in {"baidu_token", "baidu_device_oauth"}
+            else str(existing_creds.get("auth_mode") or "baidu_device_oauth")
+        )
+
+        updated_baidu_creds = {
+            "auth_mode": new_auth_mode,
+            "client_id": new_app_key,
+            "client_secret": new_secret_key,
+            "access_token": new_access,
+            "refresh_token": new_refresh,
+            "expires_at": new_expires_at,
+            "auth_status": new_auth_status,
+            "stream_mode": new_stream_mode,
+        }
+        account.encrypted_credentials = cipher.encrypt_json(updated_baidu_creds)
+        await session.commit()
+        await session.refresh(account)
+        if has_cred_update:
+            remove_drive_runtime_state(drive_id)
+        else:
+            refresh_drive_runtime_state(drive_id, rate_limit_qps=account.rate_limit_qps)
         playback_service.invalidate_drive_account(drive_id)
         mount_count = int(
             await session.scalar(
@@ -987,6 +1166,151 @@ async def cancel_115_oauth_session(
     return OkResponse(ok=True)
 
 
+@admin_router.post("/drives/baidu/auth/start", response_model=BaiduAuthStartResponse)
+async def start_baidu_oauth(
+    payload: BaiduAuthStartRequest,
+    request: Request,
+    admin_ctx: AdminAuthContext = Depends(require_admin),
+) -> BaiduAuthStartResponse:
+    cipher: CredentialCipher = request.app.state.cipher
+    oauth_mgr: BaiduOAuthManager = request.app.state.oauth_baidu_manager
+    drive_id = payload.drive_id.strip() if payload.drive_id else None
+
+    if drive_id:
+        async with request.app.state.session_factory() as session:
+            account = await session.get(DriveAccount, drive_id)
+            if account is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="目标百度网盘不存在",
+                )
+            if account.provider_type.lower() != "baidu_netdisk":
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="仅支持对 baidu_netdisk 网盘执行扫码续期",
+                )
+            existing_creds = _decrypt_creds_safe(cipher, account.encrypted_credentials)
+            app_key = (
+                (payload.app_key or "").strip()
+                or str(existing_creds.get("client_id") or "").strip()
+            )
+            secret_key = (
+                (payload.secret_key or "").strip()
+                or str(existing_creds.get("client_secret") or "").strip()
+            )
+            effective_name = (payload.name or "").strip() or account.name
+            effective_qps = (
+                payload.rate_limit_qps
+                if payload.rate_limit_qps is not None
+                else min(5.0, max(0.5, float(account.rate_limit_qps)))
+            )
+            effective_stream_mode = normalize_baidu_stream_mode(
+                payload.stream_mode
+                if payload.stream_mode is not None
+                else existing_creds.get("stream_mode")
+            )
+        if not app_key or not secret_key:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="缺少百度网盘 AppKey 或 SecretKey",
+            )
+    else:
+        effective_name = (payload.name or "").strip()
+        if not effective_name:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="新建百度网盘时必须提供账号名称",
+            )
+        app_key = (payload.app_key or "").strip()
+        secret_key = (payload.secret_key or "").strip()
+        if not app_key or not secret_key:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="新建百度网盘时必须提供 AppKey 与 SecretKey",
+            )
+        effective_qps = payload.rate_limit_qps if payload.rate_limit_qps is not None else 2.0
+        effective_stream_mode = normalize_baidu_stream_mode(payload.stream_mode)
+
+    if not _115_APP_ID_RE.fullmatch(app_key):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="百度网盘 AppKey 仅允许字母、数字、下划线与短横线",
+        )
+
+    try:
+        started = await oauth_mgr.start_auth(
+            admin_user_id=admin_ctx.user.id,
+            app_key=app_key,
+            secret_key=secret_key,
+            drive_id=drive_id,
+            name=effective_name,
+            rate_limit_qps=effective_qps,
+            stream_mode=effective_stream_mode,
+        )
+    except BaiduOAuthError as exc:
+        raise HTTPException(
+            status_code=exc.status_code or status.HTTP_502_BAD_GATEWAY,
+            detail=str(exc),
+        ) from exc
+
+    return BaiduAuthStartResponse(
+        session_id=started.session_id,
+        mode=started.mode,
+        qr_image_data_url=started.qr_image_data_url,
+        user_code=started.user_code,
+        verification_url=started.verification_url,
+        expires_at=_fmt_dt_req(started.expires_at),
+        poll_interval_ms=started.poll_interval_ms,
+    )
+
+
+@admin_router.get(
+    "/drives/baidu/auth/sessions/{session_id}/status",
+    response_model=BaiduAuthStatusResponse,
+)
+async def poll_baidu_oauth_status(
+    session_id: str,
+    request: Request,
+    admin_ctx: AdminAuthContext = Depends(require_admin),
+) -> BaiduAuthStatusResponse:
+    oauth_mgr: BaiduOAuthManager = request.app.state.oauth_baidu_manager
+    cipher: CredentialCipher = request.app.state.cipher
+    playback_service: PlaybackService = request.app.state.playback_service
+    try:
+        result = await oauth_mgr.poll_status(
+            session_id=session_id,
+            admin_user_id=admin_ctx.user.id,
+            session_factory=request.app.state.session_factory,
+            cipher=cipher,
+            playback_service=playback_service,
+        )
+    except BaiduOAuthError as exc:
+        raise HTTPException(
+            status_code=exc.status_code or status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+    return BaiduAuthStatusResponse(
+        session_id=result.session_id,
+        status=cast(Any, result.status),
+        message=result.message,
+        expires_at=_fmt_dt_req(result.expires_at),
+        poll_interval_ms=result.poll_interval_ms,
+        drive=DriveItem(**result.drive_dict) if result.drive_dict is not None else None,
+    )
+
+
+@admin_router.delete("/drives/baidu/auth/sessions/{session_id}", response_model=OkResponse)
+async def cancel_baidu_oauth_session(
+    session_id: str,
+    request: Request,
+    admin_ctx: AdminAuthContext = Depends(require_admin),
+) -> OkResponse:
+    oauth_mgr: BaiduOAuthManager = request.app.state.oauth_baidu_manager
+    oauth_mgr.cancel_session(session_id=session_id, admin_user_id=admin_ctx.user.id)
+    return OkResponse(ok=True)
+
+
 @admin_router.post("/drives/test", response_model=DriveTestResponse)
 async def test_drive_connection_unsaved(
     payload: DriveTestRequest,
@@ -1037,6 +1361,75 @@ async def test_drive_connection_unsaved(
             mock_stream_url=mock_url,
         )
         return await _run_provider_test(provider)
+    if ptype == "baidu_netdisk":
+        raw_access = (payload.access_token or payload.token or "").strip()
+        raw_refresh = (payload.refresh_token or "").strip()
+        raw_app_key = (payload.app_key or "").strip()
+        raw_secret_key = (payload.secret_key or "").strip()
+        has_unsaved_override = bool(raw_access or raw_refresh or raw_app_key or raw_secret_key)
+        if existing_snapshot is not None and not has_unsaved_override:
+            provider = await create_managed_provider(
+                request.app.state.session_factory,
+                cipher,
+                existing_snapshot,
+                mock_stream_url=mock_url,
+            )
+            return await _run_provider_test(provider)
+        if raw_app_key and not _115_APP_ID_RE.fullmatch(raw_app_key):
+            return DriveTestResponse(
+                ok=False,
+                latency_ms=0,
+                message="百度网盘 AppKey 仅允许字母、数字、下划线与短横线（1–128 位）",
+            )
+        access_token = raw_access or (
+            "" if raw_refresh else str(existing_creds.get("access_token") or "").strip()
+        )
+        refresh_token = raw_refresh or str(existing_creds.get("refresh_token") or "").strip()
+        app_key = raw_app_key or str(existing_creds.get("client_id") or "").strip()
+        secret_key = raw_secret_key or str(existing_creds.get("client_secret") or "").strip()
+        if not access_token and not (refresh_token and app_key and secret_key):
+            return DriveTestResponse(
+                ok=False,
+                latency_ms=0,
+                message=(
+                    "请填写百度网盘 access_token，"
+                    "或同时提供 refresh_token、app_key 与 secret_key"
+                ),
+            )
+        effective_stream_mode = normalize_baidu_stream_mode(
+            payload.stream_mode or existing_creds.get("stream_mode")
+        )
+        temp_creds: dict[str, Any] = {
+            "auth_mode": "baidu_token",
+            "client_id": app_key,
+            "client_secret": secret_key,
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "expires_at": None,
+            "auth_status": "authorized",
+            "stream_mode": effective_stream_mode,
+        }
+
+        async def _load_temp_baidu_creds() -> dict[str, Any]:
+            return dict(temp_creds)
+
+        async def _save_temp_baidu_creds(updated: dict[str, Any]) -> None:
+            temp_creds.clear()
+            temp_creds.update(updated)
+
+        return await _run_provider_test(
+            BaiduNetdiskProvider(
+                auth_mode="baidu_token",
+                client_id=app_key,
+                client_secret=secret_key,
+                access_token=access_token,
+                refresh_token=refresh_token,
+                stream_mode=effective_stream_mode,
+                rate_limit_qps=existing_qps,
+                load_credentials=_load_temp_baidu_creds,
+                on_credentials_updated=_save_temp_baidu_creds,
+            )
+        )
     if ptype != "openlist":
         return DriveTestResponse(
             ok=False,

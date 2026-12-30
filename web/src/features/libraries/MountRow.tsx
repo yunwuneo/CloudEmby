@@ -41,6 +41,7 @@ export function MountRow({
   const isRunning = triggering || task?.status === 'pending' || task?.status === 'running';
   const lastScanRef = task?.finished_at ?? task?.started_at ?? mount.last_scanned_at ?? null;
   const is115 = mount.drive_type === '115_open';
+  const isBaidu = mount.drive_type === 'baidu_netdisk';
 
   const renderTriggerSourceBadge = () => {
     if (!task) return null;
@@ -60,8 +61,22 @@ export function MountRow({
       <TableRow>
         <TableCell className="min-w-[140px] whitespace-nowrap">
           <div className="flex items-center gap-2">
-            <Badge variant={mount.drive_type === 'openlist' ? 'info' : is115 ? 'accent' : 'mono'}>
-              {mount.drive_type === 'openlist' ? 'OpenList' : is115 ? '115' : 'Mock'}
+            <Badge
+              variant={
+                mount.drive_type === 'openlist' || isBaidu
+                  ? 'info'
+                  : is115
+                    ? 'accent'
+                    : 'mono'
+              }
+            >
+              {mount.drive_type === 'openlist'
+                ? 'OpenList'
+                : isBaidu
+                  ? 'BAIDU'
+                  : is115
+                    ? '115'
+                    : 'Mock'}
             </Badge>
             <span className="truncate font-medium text-ink-primary">{mount.drive_name}</span>
           </div>

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cloudemby.core.security import CredentialCipher
 from cloudemby.db.models.library import Library
 from cloudemby.db.models.media import MediaItem
 from cloudemby.emby.auth import EmbyAuthContext, get_db, require_emby_auth
@@ -28,6 +29,10 @@ _ITEM_TYPE_CANONICAL: dict[str, str] = {
 
 def _get_media_service(request: Request) -> MediaQueryService:
     return request.app.state.media_service
+
+
+def _get_cipher(request: Request) -> CredentialCipher:
+    return request.app.state.cipher
 
 
 def _parse_item_types(raw_list: list[str]) -> list[str] | None:
@@ -98,6 +103,7 @@ async def _handle_items_query(
     auth: EmbyAuthContext,
     session: AsyncSession,
     media_service: MediaQueryService,
+    cipher: CredentialCipher,
 ) -> dict[str, Any]:
     cfg = await get_system_settings_map(session)
     server_id = cfg.get("server_id", "")
@@ -141,6 +147,7 @@ async def _handle_items_query(
             user_id=effective_user_id,
             server_id=server_id,
             token=auth.raw_token,
+            cipher=cipher,
         )
         return {"Items": dtos, "TotalRecordCount": total, "StartIndex": start_index}
 
@@ -167,6 +174,7 @@ async def _handle_items_query(
         user_id=effective_user_id,
         server_id=server_id,
         token=auth.raw_token,
+        cipher=cipher,
     )
     return {"Items": dtos, "TotalRecordCount": total, "StartIndex": start_index}
 
@@ -178,6 +186,7 @@ async def get_latest_items(
     auth: EmbyAuthContext = Depends(require_emby_auth),
     session: AsyncSession = Depends(get_db),
     media_service: MediaQueryService = Depends(_get_media_service),
+    cipher: CredentialCipher = Depends(_get_cipher),
 ) -> list[dict[str, Any]]:
     """Per Emby specification, `/Items/Latest` returns a bare JSON array."""
     effective_user_id = resolve_authorized_user_id(user_id, auth)
@@ -221,6 +230,7 @@ async def get_latest_items(
         user_id=effective_user_id,
         server_id=server_id,
         token=auth.raw_token,
+        cipher=cipher,
     )
 
 
@@ -231,6 +241,7 @@ async def get_resume_items(
     auth: EmbyAuthContext = Depends(require_emby_auth),
     session: AsyncSession = Depends(get_db),
     media_service: MediaQueryService = Depends(_get_media_service),
+    cipher: CredentialCipher = Depends(_get_cipher),
 ) -> dict[str, Any]:
     effective_user_id = resolve_authorized_user_id(user_id, auth)
     cfg = await get_system_settings_map(session)
@@ -251,6 +262,7 @@ async def get_resume_items(
         user_id=effective_user_id,
         server_id=server_id,
         token=auth.raw_token,
+        cipher=cipher,
     )
     return {"Items": dtos, "TotalRecordCount": len(dtos), "StartIndex": 0}
 
@@ -262,6 +274,7 @@ async def get_item_detail(
     auth: EmbyAuthContext = Depends(require_emby_auth),
     session: AsyncSession = Depends(get_db),
     media_service: MediaQueryService = Depends(_get_media_service),
+    cipher: CredentialCipher = Depends(_get_cipher),
 ) -> dict[str, Any]:
     effective_user_id = resolve_authorized_user_id(user_id, auth)
     cfg = await get_system_settings_map(session)
@@ -276,6 +289,7 @@ async def get_item_detail(
             user_id=effective_user_id,
             server_id=server_id,
             token=auth.raw_token,
+            cipher=cipher,
         )
         return dtos[0]
 
@@ -294,6 +308,7 @@ async def get_user_items(
     auth: EmbyAuthContext = Depends(require_emby_auth),
     session: AsyncSession = Depends(get_db),
     media_service: MediaQueryService = Depends(_get_media_service),
+    cipher: CredentialCipher = Depends(_get_cipher),
 ) -> dict[str, Any]:
     effective_user_id = resolve_authorized_user_id(user_id, auth)
     return await _handle_items_query(
@@ -302,6 +317,7 @@ async def get_user_items(
         auth=auth,
         session=session,
         media_service=media_service,
+        cipher=cipher,
     )
 
 
@@ -311,6 +327,7 @@ async def get_items(
     auth: EmbyAuthContext = Depends(require_emby_auth),
     session: AsyncSession = Depends(get_db),
     media_service: MediaQueryService = Depends(_get_media_service),
+    cipher: CredentialCipher = Depends(_get_cipher),
 ) -> dict[str, Any]:
     user_id_param = query.get("userid")
     effective_user_id = (
@@ -322,6 +339,7 @@ async def get_items(
         auth=auth,
         session=session,
         media_service=media_service,
+        cipher=cipher,
     )
 
 

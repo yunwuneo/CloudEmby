@@ -19,8 +19,22 @@ export function MediaSourceCard({ file }: { file: MediaFileItem }) {
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0 flex-1 space-y-1">
           <div className="flex flex-wrap items-center gap-1.5">
-            <Badge variant={file.drive_type === 'openlist' ? 'info' : 'mono'}>
-              {file.drive_type === 'openlist' ? 'OpenList' : file.drive_type === 'mock' ? 'Mock' : '115'}
+            <Badge
+              variant={
+                file.drive_type === 'openlist' || file.drive_type === 'baidu_netdisk'
+                  ? 'info'
+                  : file.drive_type === '115_open'
+                    ? 'accent'
+                    : 'mono'
+              }
+            >
+              {file.drive_type === 'openlist'
+                ? 'OpenList'
+                : file.drive_type === 'baidu_netdisk'
+                  ? 'BAIDU'
+                  : file.drive_type === 'mock'
+                    ? 'Mock'
+                    : '115'}
             </Badge>
             <span className="text-[12px] text-ink-secondary">{file.drive_name}</span>
           </div>

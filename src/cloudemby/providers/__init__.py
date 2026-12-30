@@ -1,5 +1,6 @@
 """Cloud drive provider abstraction and concrete adapters."""
 
+from cloudemby.providers.baidu import BaiduNetdiskProvider, BaiduOAuthManager
 from cloudemby.providers.base import (
     CloudDriveProvider,
     ConnectionCheckResult,
@@ -17,6 +18,8 @@ from cloudemby.providers.mock import MockDriveProvider
 from cloudemby.providers.openlist import OpenListDriveProvider
 
 __all__ = [
+    "BaiduNetdiskProvider",
+    "BaiduOAuthManager",
     "CloudDriveProvider",
     "ConnectionCheckResult",
     "CredentialsLoaderCallback",

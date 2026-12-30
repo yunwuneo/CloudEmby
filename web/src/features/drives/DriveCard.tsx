@@ -72,20 +72,34 @@ export function DriveCard({
   const isMock = drive.provider_type === 'mock';
   const isOpenList = drive.provider_type === 'openlist';
   const is115 = drive.provider_type === '115_open';
-  const providerLabel = isOpenList ? 'OpenList' : isMock ? 'Mock' : '115 开放平台';
+  const isBaidu = drive.provider_type === 'baidu_netdisk';
+  const isOAuthCloud = is115 || isBaidu;
+  const providerLabel = isOpenList
+    ? 'OpenList'
+    : isMock
+      ? 'Mock'
+      : isBaidu
+        ? '百度网盘'
+        : '115 开放平台';
   const authLabel =
     drive.auth_mode === 'pkce_oauth'
       ? 'PKCE OAuth'
-      : drive.auth_mode === 'token'
-        ? '静态 Token'
-        : drive.auth_mode === 'password'
-          ? '账号密码'
-          : '无需鉴权';
+      : drive.auth_mode === 'baidu_device_oauth'
+        ? '设备码 OAuth'
+        : drive.auth_mode === 'baidu_token'
+          ? '手动 Token'
+          : drive.auth_mode === 'token'
+            ? '静态 Token'
+            : drive.auth_mode === 'password'
+              ? '账号密码'
+              : '无需鉴权';
 
-  const Icon = is115 ? Cloud : HardDrive;
-  const needsReauth = is115 && drive.auth_status === 'reauth_required';
-  const expiringSoon = is115 && drive.auth_status === 'expiring_soon';
-  const tokenValidity = is115 ? formatTokenValidity(drive.token_expires_at, drive.auth_status) : null;
+  const Icon = isOAuthCloud ? Cloud : HardDrive;
+  const needsReauth = isOAuthCloud && drive.auth_status === 'reauth_required';
+  const expiringSoon = isOAuthCloud && drive.auth_status === 'expiring_soon';
+  const tokenValidity = isOAuthCloud
+    ? formatTokenValidity(drive.token_expires_at, drive.auth_status)
+    : null;
 
   return (
     <Card
@@ -116,15 +130,20 @@ export function DriveCard({
                 </h3>
               </div>
               <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
-                <Badge variant={is115 ? 'accent' : isOpenList ? 'info' : 'mono'}>
+                <Badge variant={is115 ? 'accent' : isOpenList || isBaidu ? 'info' : 'mono'}>
                   {providerLabel}
                 </Badge>
-                {is115 && drive.auth_status === 'authorized' && (
+                {isBaidu && (
+                  <Badge variant={drive.stream_mode === 'redirect' ? 'mono' : 'ok'}>
+                    {drive.stream_mode === 'redirect' ? '302 直连' : '代理拉流'}
+                  </Badge>
+                )}
+                {isOAuthCloud && drive.auth_status === 'authorized' && (
                   <Badge variant="ok" dot>
                     已授权
                   </Badge>
                 )}
-                {is115 && drive.auth_status === 'expiring_soon' && (
+                {isOAuthCloud && drive.auth_status === 'expiring_soon' && (
                   <Badge
                     variant="warn"
                     dot
@@ -137,7 +156,7 @@ export function DriveCard({
                     凭证即将过期
                   </Badge>
                 )}
-                {is115 && drive.auth_status === 'reauth_required' && (
+                {isOAuthCloud && drive.auth_status === 'reauth_required' && (
                   <Badge variant="danger" dot>
                     需重新扫码
                   </Badge>
@@ -176,6 +195,47 @@ export function DriveCard({
                   >
                     在系统设置中配置 →
                   </Link>
+                </dd>
+              </div>
+            </>
+          ) : isBaidu ? (
+            <>
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-ink-muted shrink-0">鉴权方式</dt>
+                <dd className="flex items-center gap-1.5 text-right text-ink-secondary">
+                  <span>{authLabel}</span>
+                  {drive.has_credentials && (
+                    <span className="font-mono text-[11.5px] text-ink-muted">
+                      {drive.credential_mask || '••••••••'}
+                    </span>
+                  )}
+                </dd>
+              </div>
+              {drive.app_id_mask && (
+                <div className="flex items-center justify-between gap-3">
+                  <dt className="text-ink-muted shrink-0">AppKey</dt>
+                  <dd className="truncate text-right font-mono text-[12px] text-ink-primary">
+                    {drive.app_id_mask}
+                  </dd>
+                </div>
+              )}
+              {drive.username_hint && (
+                <div className="flex items-center justify-between gap-3">
+                  <dt className="text-ink-muted shrink-0">账号</dt>
+                  <dd className="truncate text-right font-mono text-[12px] text-ink-secondary">
+                    {drive.username_hint}
+                  </dd>
+                </div>
+              )}
+              <div className="flex items-center justify-between gap-3">
+                <dt className="text-ink-muted shrink-0">凭证有效期</dt>
+                <dd
+                  title={
+                    drive.token_expires_at ? formatDateTime(drive.token_expires_at) : undefined
+                  }
+                  className={cn('text-right tabular-nums', tokenValidity?.toneClass)}
+                >
+                  {tokenValidity?.text}
                 </dd>
               </div>
             </>
@@ -262,12 +322,14 @@ export function DriveCard({
           </div>
         </dl>
 
-        {/* Inline 115 reauth warning */}
+        {/* Inline OAuth reauth warning */}
         {needsReauth && !testResult && (
           <div className="mt-3.5 flex items-start gap-2 rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-2 text-[12px] text-status-danger-text">
             <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
             <span className="min-w-0 break-words leading-snug">
-              授权凭证已失效或超过 2 台设备限制被顶下线，请点击「重新扫码」恢复。
+              {is115
+                ? '授权凭证已失效或超过 2 台设备限制被顶下线，请点击「重新扫码」恢复。'
+                : '授权凭证已失效或过期，请点击「重新扫码」或编辑更新凭证恢复。'}
             </span>
           </div>
         )}
@@ -315,7 +377,7 @@ export function DriveCard({
 
         {!isMock && (
           <div className="flex items-center gap-1">
-            {is115 && (
+            {isOAuthCloud && (
               <Button
                 variant={needsReauth || expiringSoon ? 'secondary' : 'ghost'}
                 size="sm"
@@ -330,7 +392,7 @@ export function DriveCard({
                 重新扫码
               </Button>
             )}
-            {is115 ? (
+            {isOAuthCloud ? (
               <Button
                 variant="ghost"
                 size="icon-sm"

@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import (
     FileResponse,
@@ -33,6 +34,7 @@ from cloudemby.db.session import create_async_engine_from_url
 from cloudemby.emby.fallback import emby_allowlist_fallback_router, emby_catchall_router
 from cloudemby.emby.routers import emby_router
 from cloudemby.emby.routing import mount_case_insensitive_routes
+from cloudemby.providers.baidu import BaiduOAuthManager
 from cloudemby.providers.drive115 import Drive115OAuthManager
 from cloudemby.scanner.scheduler import ScanScheduler
 from cloudemby.scanner.seed import seed_initial_data
@@ -182,7 +184,11 @@ def _ensure_schema_sync(connection: Any) -> None:
                 "Alembic upgrade failed inside lifespan; falling back to metadata.create_all",
                 exc_info=True,
             )
+            if connection.in_transaction():
+                connection.rollback()
     Base.metadata.create_all(connection)
+    if connection.in_transaction():
+        connection.commit()
 
 
 def create_app(
@@ -212,7 +218,7 @@ def create_app(
         )
 
         if run_migrations:
-            async with engine.begin() as conn:
+            async with engine.connect() as conn:
                 await conn.run_sync(_ensure_schema_sync)
 
         auth_service = AuthService()
@@ -239,6 +245,11 @@ def create_app(
             mock_stream_url=runtime_settings.mock_stream_url,
         )
         oauth_115_manager = Drive115OAuthManager()
+        oauth_baidu_manager = BaiduOAuthManager()
+        proxy_http_client = httpx.AsyncClient(
+            follow_redirects=False,
+            timeout=httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=15.0),
+        )
 
         app.state.settings = runtime_settings
         app.state.cipher = cipher
@@ -250,6 +261,8 @@ def create_app(
         app.state.asset_service = asset_service
         app.state.scanner_service = scanner_service
         app.state.oauth_115_manager = oauth_115_manager
+        app.state.oauth_baidu_manager = oauth_baidu_manager
+        app.state.proxy_http_client = proxy_http_client
         app.state.background_tasks: set[asyncio.Task[Any]] = set()
         scan_scheduler = ScanScheduler(
             session_factory,
@@ -295,6 +308,7 @@ def create_app(
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending, return_exceptions=True)
+            await proxy_http_client.aclose()
             await engine.dispose()
 
     app = FastAPI(

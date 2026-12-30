@@ -45,6 +45,9 @@ function createRootStack(drive?: DriveItem): DirStackItem[] {
   if (drive?.provider_type === '115_open') {
     return [{ label: '/', path: '/', externalId: '0' }];
   }
+  if (drive?.provider_type === 'baidu_netdisk') {
+    return [{ label: '/', path: '/', externalId: '/' }];
+  }
   return [{ label: '根目录', path: '/', externalId: '/' }];
 }
 
@@ -106,6 +109,7 @@ export function RemoteDirectoryPickerModal({
     [enabledDrives, selectedDriveId],
   );
   const is115 = selectedDrive?.provider_type === '115_open';
+  const isBaidu = selectedDrive?.provider_type === 'baidu_netdisk';
 
   const currentStackItem = dirStack[dirStack.length - 1] ?? createRootStack(selectedDrive)[0];
   const currentPath = currentStackItem.path;
@@ -223,7 +227,7 @@ export function RemoteDirectoryPickerModal({
 
   const isAuthError =
     isError &&
-    is115 &&
+    (is115 || isBaidu) &&
     ((error instanceof ApiError && error.status === 424) ||
       /授权|过期|重新扫码|token|unauthorized/i.test(getErrorMessage(error, '')));
 
@@ -296,7 +300,15 @@ export function RemoteDirectoryPickerModal({
                 enabledDrives.length > 0
                   ? enabledDrives.map((d) => ({
                       value: d.id,
-                      label: `${d.name} (${d.provider_type === 'openlist' ? 'OpenList' : d.provider_type === 'mock' ? 'Mock' : '115 开放平台'})`,
+                      label: `${d.name} (${
+                        d.provider_type === 'openlist'
+                          ? 'OpenList'
+                          : d.provider_type === 'mock'
+                            ? 'Mock'
+                            : d.provider_type === 'baidu_netdisk'
+                              ? '百度网盘'
+                              : '115 开放平台'
+                      })`,
                     }))
                   : [{ value: '', label: '暂无已启用的网盘' }]
               }

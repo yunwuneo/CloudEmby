@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from cloudemby.core.rate_limiter import AsyncTokenBucket
 from cloudemby.core.security import CredentialCipher
 from cloudemby.db.models.drive import DriveAccount
+from cloudemby.providers.baidu import BaiduNetdiskProvider, normalize_baidu_stream_mode
 from cloudemby.providers.base import (
     CloudDriveProvider,
     CredentialsLoaderCallback,
@@ -185,6 +186,30 @@ def create_provider(
             rate_limiter=runtime_entry.rate_limiter if runtime_entry is not None else None,
             refresh_lock=runtime_entry.login_lock if runtime_entry is not None else None,
             runtime_state=runtime_entry,
+            load_credentials=load_credentials,
+            on_credentials_updated=on_credentials_updated,
+        )
+    if ptype == "baidu_netdisk":
+        baidu_runtime: _DriveRuntimeState | None = None
+        if account.id:
+            baidu_runtime = get_drive_runtime_entry(
+                account.id,
+                rate_limit_qps=account.rate_limit_qps,
+            )
+        return BaiduNetdiskProvider(
+            drive_account_id=account.id or None,
+            auth_mode=str(creds.get("auth_mode") or "baidu_device_oauth"),
+            client_id=str(creds.get("client_id") or ""),
+            client_secret=str(creds.get("client_secret") or ""),
+            access_token=str(creds.get("access_token") or ""),
+            refresh_token=str(creds.get("refresh_token") or ""),
+            expires_at=creds.get("expires_at"),
+            auth_status=str(creds.get("auth_status") or "authorized"),
+            stream_mode=normalize_baidu_stream_mode(creds.get("stream_mode")),
+            rate_limit_qps=account.rate_limit_qps,
+            rate_limiter=baidu_runtime.rate_limiter if baidu_runtime is not None else None,
+            refresh_lock=baidu_runtime.login_lock if baidu_runtime is not None else None,
+            runtime_state=baidu_runtime,
             load_credentials=load_credentials,
             on_credentials_updated=on_credentials_updated,
         )

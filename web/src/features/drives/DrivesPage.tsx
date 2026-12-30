@@ -17,6 +17,7 @@ import { useToast } from '../../components/ui/Toast';
 import { DriveCard } from './DriveCard';
 import { Drive115AddCard } from './Drive115AddCard';
 import { Drive115AuthModal } from './Drive115AuthModal';
+import { DriveBaiduAuthModal } from './DriveBaiduAuthModal';
 import { DriveFormDrawer } from './DriveFormDrawer';
 
 export function DrivesPage() {
@@ -27,6 +28,11 @@ export function DrivesPage() {
   const [editingDrive, setEditingDrive] = useState<DriveItem | null>(null);
   const [deletingDrive, setDeletingDrive] = useState<DriveItem | null>(null);
   const [auth115Modal, setAuth115Modal] = useState<{
+    open: boolean;
+    mode: 'create' | 'reauth';
+    drive: DriveItem | null;
+  }>({ open: false, mode: 'create', drive: null });
+  const [authBaiduModal, setAuthBaiduModal] = useState<{
     open: boolean;
     mode: 'create' | 'reauth';
     drive: DriveItem | null;
@@ -134,9 +140,16 @@ export function DrivesPage() {
             <Button
               variant="secondary"
               icon={<QrCode className="h-4 w-4" strokeWidth={1.75} />}
+              onClick={() => setAuthBaiduModal({ open: true, mode: 'create', drive: null })}
+            >
+              添加百度网盘
+            </Button>
+            <Button
+              variant="secondary"
+              icon={<QrCode className="h-4 w-4" strokeWidth={1.75} />}
               onClick={() => setAuth115Modal({ open: true, mode: 'create', drive: null })}
             >
-              添加 115 开放平台
+              添加 115
             </Button>
             <Button
               variant="primary"
@@ -146,7 +159,7 @@ export function DrivesPage() {
                 setDrawerOpen(true);
               }}
             >
-              添加 OpenList 网盘
+              添加 OpenList
             </Button>
           </div>
         }
@@ -171,7 +184,13 @@ export function DrivesPage() {
               testResult={testResults[drive.id]}
               onTest={() => void handleTestCard(drive)}
               onToggle={(enabled) => toggleMutation.mutate({ id: drive.id, is_enabled: enabled })}
-              onReauth={() => setAuth115Modal({ open: true, mode: 'reauth', drive })}
+              onReauth={() => {
+                if (drive.provider_type === 'baidu_netdisk') {
+                  setAuthBaiduModal({ open: true, mode: 'reauth', drive });
+                } else {
+                  setAuth115Modal({ open: true, mode: 'reauth', drive });
+                }
+              }}
               onEdit={() => {
                 setEditingDrive(drive);
                 setDrawerOpen(true);
@@ -198,7 +217,11 @@ export function DrivesPage() {
         onReauth={(drive) => {
           setDrawerOpen(false);
           setEditingDrive(null);
-          setAuth115Modal({ open: true, mode: 'reauth', drive });
+          if (drive.provider_type === 'baidu_netdisk') {
+            setAuthBaiduModal({ open: true, mode: 'reauth', drive });
+          } else {
+            setAuth115Modal({ open: true, mode: 'reauth', drive });
+          }
         }}
         onSubmit={async (payload, driveId) => {
           await saveMutation.mutateAsync({ payload, driveId });
@@ -210,6 +233,21 @@ export function DrivesPage() {
         mode={auth115Modal.mode}
         drive={auth115Modal.drive}
         onClose={() => setAuth115Modal((prev) => ({ ...prev, open: false }))}
+        onAuthorized={(savedDrive) => {
+          setTestResults((prev) => {
+            if (!(savedDrive.id in prev)) return prev;
+            const next = { ...prev };
+            delete next[savedDrive.id];
+            return next;
+          });
+        }}
+      />
+
+      <DriveBaiduAuthModal
+        open={authBaiduModal.open}
+        mode={authBaiduModal.mode}
+        drive={authBaiduModal.drive}
+        onClose={() => setAuthBaiduModal((prev) => ({ ...prev, open: false }))}
         onAuthorized={(savedDrive) => {
           setTestResults((prev) => {
             if (!(savedDrive.id in prev)) return prev;

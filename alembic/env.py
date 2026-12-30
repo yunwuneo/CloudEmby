@@ -6,7 +6,7 @@ import asyncio
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import pool
+from sqlalchemy import event, pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
@@ -48,6 +48,16 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
+    is_sqlite = connection.dialect.name == "sqlite"
+    caller_in_tx = connection.in_transaction()
+
+    if is_sqlite:
+        # Exit any implicit SQLAlchemy autobegin transaction and disable SQLite FK checks
+        # before batch_alter_table rebuilds parent tables.
+        connection.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        if not caller_in_tx and connection.in_transaction():
+            connection.commit()
+
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
@@ -55,8 +65,55 @@ def do_run_migrations(connection: Connection) -> None:
         compare_type=True,
     )
 
-    with context.begin_transaction():
-        context.run_migrations()
+    try:
+        with context.begin_transaction():
+            context.run_migrations()
+        if is_sqlite:
+            violations = connection.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
+            if not caller_in_tx and connection.in_transaction():
+                connection.rollback()
+            if violations:
+                raise RuntimeError(
+                    f"SQLite foreign_key_check failed after migrations: {violations}"
+                )
+    finally:
+        if is_sqlite:
+            if not caller_in_tx and connection.in_transaction():
+                connection.rollback()
+            connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+            if not caller_in_tx and connection.in_transaction():
+                connection.rollback()
+            if (
+                caller_in_tx
+                and connection.exec_driver_sql("PRAGMA foreign_keys").scalar() != 1
+            ):
+                # Caller holds an outer transaction (e.g. engine.begin()); SQLite ignores
+                # PRAGMA foreign_keys=ON mid-transaction, so restore it on pool checkin.
+                raw_con = connection.connection
+                target_dbapi_con = (
+                    getattr(raw_con, "dbapi_connection", raw_con)
+                    if raw_con is not None
+                    else None
+                )
+                if target_dbapi_con is not None:
+                    restored = False
+
+                    @event.listens_for(connection.engine, "checkin")
+                    def _restore_sqlite_fk(dbapi_con: object, _con_rec: object) -> None:
+                        nonlocal restored, target_dbapi_con
+                        if (
+                            restored
+                            or dbapi_con is None
+                            or dbapi_con is not target_dbapi_con
+                        ):
+                            return
+                        restored = True
+                        target_dbapi_con = None
+                        cursor = dbapi_con.cursor()  # type: ignore[attr-defined]
+                        try:
+                            cursor.execute("PRAGMA foreign_keys=ON")
+                        finally:
+                            cursor.close()
 
 
 async def run_async_migrations() -> None:

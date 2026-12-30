@@ -10,12 +10,15 @@ from urllib.parse import quote
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from cloudemby.core.security import CredentialCipher
 from cloudemby.core.ticks import played_percentage
+from cloudemby.db.models.drive import DriveAccount
 from cloudemby.db.models.library import Library
 from cloudemby.db.models.media import MediaFile, MediaItem
 from cloudemby.db.models.play_state import UserPlayState
 from cloudemby.db.models.system import SystemSetting
 from cloudemby.db.models.user import User
+from cloudemby.providers.baidu import BAIDU_PAN_USER_AGENT, normalize_baidu_stream_mode
 
 _RESOLUTION_DIMENSIONS: dict[str, tuple[int, int]] = {
     "2160p": (3840, 2160),
@@ -72,6 +75,35 @@ def _sorted_available_files(item: MediaItem) -> list[MediaFile]:
 async def get_system_settings_map(session: AsyncSession) -> dict[str, str]:
     rows = (await session.scalars(select(SystemSetting))).all()
     return {row.key: row.value for row in rows}
+
+
+async def resolve_required_headers_by_drive(
+    session: AsyncSession,
+    cipher: CredentialCipher,
+    files: list[MediaFile],
+) -> dict[str, dict[str, str]]:
+    """Return optional RequiredHttpHeaders per drive_account_id (e.g. Baidu redirect mode)."""
+    baidu_drive_ids = {
+        mf.drive_account_id
+        for mf in files
+        if mf.drive_type.lower() == "baidu_netdisk" and mf.drive_account_id
+    }
+    if not baidu_drive_ids:
+        return {}
+    drives = (
+        await session.scalars(select(DriveAccount).where(DriveAccount.id.in_(baidu_drive_ids)))
+    ).all()
+    headers_by_drive: dict[str, dict[str, str]] = {}
+    for drive in drives:
+        if not drive.encrypted_credentials:
+            continue
+        try:
+            creds = cipher.decrypt_json(drive.encrypted_credentials)
+        except ValueError:
+            continue
+        if normalize_baidu_stream_mode(creds.get("stream_mode")) == "redirect":
+            headers_by_drive[drive.id] = {"User-Agent": BAIDU_PAN_USER_AGENT}
+    return headers_by_drive
 
 
 def map_user_dto(user: User, server_id: str) -> dict[str, Any]:
@@ -251,6 +283,7 @@ def map_media_source(
     mf: MediaFile,
     *,
     token: str | None = None,
+    required_headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Map a physical MediaFile to a direct-play-only Emby MediaSourceInfo.
 
@@ -290,7 +323,7 @@ def map_media_source(
         "DirectStreamUrl": stream_url,
         "DefaultAudioStreamIndex": 1,
         "MediaStreams": streams,
-        "RequiredHttpHeaders": {},
+        "RequiredHttpHeaders": dict(required_headers) if required_headers else {},
         "Formats": [container],
     }
     if default_sub_idx is not None:
@@ -310,6 +343,7 @@ def map_base_item_dto(
     unplayed_item_count: int | None = None,
     child_count: int | None = None,
     played_override: bool | None = None,
+    required_headers_by_drive: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Map a MediaItem ORM object to an Emby BaseItemDto dict."""
     is_folder = item.item_type in {"Series", "Season"}
@@ -411,7 +445,17 @@ def map_base_item_dto(
             dto["Container"] = _normalize_container(available_files[0].container)
             dto["HasSubtitles"] = any(bool(mf.subtitles) for mf in available_files)
             dto["MediaSources"] = [
-                map_media_source(item, mf, token=token) for mf in available_files
+                map_media_source(
+                    item,
+                    mf,
+                    token=token,
+                    required_headers=(
+                        required_headers_by_drive.get(mf.drive_account_id)
+                        if required_headers_by_drive
+                        else None
+                    ),
+                )
+                for mf in available_files
             ]
         else:
             dto["MediaSources"] = []

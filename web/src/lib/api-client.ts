@@ -2,6 +2,9 @@ import type {
   Drive115AuthStartRequest,
   Drive115AuthStartResponse,
   Drive115AuthStatusResponse,
+  DriveBaiduAuthStartRequest,
+  DriveBaiduAuthStartResponse,
+  DriveBaiduAuthStatusResponse,
   DriveBrowseResponse,
   DriveCreateRequest,
   DriveItem,
@@ -213,6 +216,20 @@ export const api = {
     cancel115Auth: (sessionId: string) =>
       apiRequest<OkResponse>(
         `/api/admin/drives/115/auth/sessions/${encodeURIComponent(sessionId)}`,
+        { method: 'DELETE' },
+      ),
+    startBaiduAuth: (payload: DriveBaiduAuthStartRequest) =>
+      apiRequest<DriveBaiduAuthStartResponse>('/api/admin/drives/baidu/auth/start', {
+        method: 'POST',
+        body: payload,
+      }),
+    pollBaiduAuthStatus: (sessionId: string) =>
+      apiRequest<DriveBaiduAuthStatusResponse>(
+        `/api/admin/drives/baidu/auth/sessions/${encodeURIComponent(sessionId)}/status`,
+      ),
+    cancelBaiduAuth: (sessionId: string) =>
+      apiRequest<OkResponse>(
+        `/api/admin/drives/baidu/auth/sessions/${encodeURIComponent(sessionId)}`,
         { method: 'DELETE' },
       ),
   },

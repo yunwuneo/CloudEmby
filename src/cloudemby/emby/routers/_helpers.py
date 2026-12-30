@@ -9,9 +9,10 @@ from fastapi import HTTPException, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from cloudemby.db.models.media import MediaItem
+from cloudemby.core.security import CredentialCipher
+from cloudemby.db.models.media import MediaFile, MediaItem
 from cloudemby.emby.auth import EmbyAuthContext
-from cloudemby.emby.mapper import map_base_item_dto
+from cloudemby.emby.mapper import map_base_item_dto, resolve_required_headers_by_drive
 from cloudemby.services.media import MediaQueryService
 
 
@@ -69,6 +70,7 @@ async def serialize_media_items(
     server_id: str,
     token: str | None,
     include_media_sources: bool = True,
+    cipher: CredentialCipher | None = None,
 ) -> list[dict[str, Any]]:
     """Batch-enrich MediaItems with play states, parent names, and unplayed counts."""
     if not items:
@@ -130,6 +132,17 @@ async def serialize_media_items(
             if s_id:
                 series_child_counts[s_id] = int(cnt or 0)
 
+    required_headers_by_drive: dict[str, dict[str, str]] = {}
+    if include_media_sources and cipher is not None:
+        all_files: list[MediaFile] = []
+        for item in items:
+            if item.item_type in {"Movie", "Episode"}:
+                all_files.extend(mf for mf in item.files if mf.is_available)
+        if all_files:
+            required_headers_by_drive = await resolve_required_headers_by_drive(
+                session, cipher, all_files
+            )
+
     results: list[dict[str, Any]] = []
     for item in items:
         unplayed: int | None = None
@@ -161,6 +174,7 @@ async def serialize_media_items(
                 unplayed_item_count=unplayed,
                 child_count=child_count,
                 played_override=played_override,
+                required_headers_by_drive=required_headers_by_drive,
             )
         )
     return results

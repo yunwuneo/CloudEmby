@@ -83,18 +83,20 @@ export function DashboardPage() {
             ) : (
               data.drives.slice(0, 5).map((drive) => {
                 const is115 = drive.provider_type === '115_open';
+                const isBaidu = drive.provider_type === 'baidu_netdisk';
+                const isOAuthCloud = is115 || isBaidu;
                 const dotClass = !drive.is_enabled
                   ? 'bg-status-muted'
-                  : is115 && drive.auth_status === 'reauth_required'
+                  : isOAuthCloud && drive.auth_status === 'reauth_required'
                     ? 'bg-status-danger'
-                    : is115 && drive.auth_status === 'expiring_soon'
+                    : isOAuthCloud && drive.auth_status === 'expiring_soon'
                       ? 'bg-status-warn'
                       : 'bg-status-ok';
                 const dotTitle = !drive.is_enabled
                   ? '已停用'
-                  : is115 && drive.auth_status === 'reauth_required'
+                  : isOAuthCloud && drive.auth_status === 'reauth_required'
                     ? '需重新扫码'
-                    : is115 && drive.auth_status === 'expiring_soon'
+                    : isOAuthCloud && drive.auth_status === 'expiring_soon'
                       ? '凭证即将过期'
                       : '正常启用';
 
@@ -116,7 +118,7 @@ export function DashboardPage() {
                           </span>
                           <Badge
                             variant={
-                              drive.provider_type === 'openlist'
+                              drive.provider_type === 'openlist' || isBaidu
                                 ? 'info'
                                 : is115
                                   ? 'accent'
@@ -125,21 +127,23 @@ export function DashboardPage() {
                           >
                             {drive.provider_type === 'openlist'
                               ? 'OpenList'
-                              : is115
-                                ? '115 开放平台'
-                                : 'Mock'}
+                              : isBaidu
+                                ? '百度网盘'
+                                : is115
+                                  ? '115 开放平台'
+                                  : 'Mock'}
                           </Badge>
-                          {is115 && drive.auth_status === 'authorized' && (
+                          {isOAuthCloud && drive.auth_status === 'authorized' && (
                             <Badge variant="ok" dot>
                               已授权
                             </Badge>
                           )}
-                          {is115 && drive.auth_status === 'expiring_soon' && (
+                          {isOAuthCloud && drive.auth_status === 'expiring_soon' && (
                             <Badge variant="warn" dot>
                               即将过期
                             </Badge>
                           )}
-                          {is115 && drive.auth_status === 'reauth_required' && (
+                          {isOAuthCloud && drive.auth_status === 'reauth_required' && (
                             <Badge variant="danger" dot>
                               需重新扫码
                             </Badge>
@@ -150,7 +154,9 @@ export function DashboardPage() {
                             ? '内置演示源 · 免配置'
                             : is115
                               ? `AppID ${drive.app_id_mask ?? '••••'}`
-                              : formatHostFromUrl(drive.base_url)}
+                              : isBaidu
+                                ? `${drive.stream_mode === 'redirect' ? '302 直连' : '代理拉流'}${drive.app_id_mask ? ` · AppKey ${drive.app_id_mask}` : ''}`
+                                : formatHostFromUrl(drive.base_url)}
                         </div>
                       </div>
                     </div>

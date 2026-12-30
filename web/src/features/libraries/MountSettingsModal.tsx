@@ -42,8 +42,15 @@ export function MountSettingsModal({
   };
 
   const is115 = mount?.drive_type === '115_open';
+  const isBaidu = mount?.drive_type === 'baidu_netdisk';
   const isOpenList = mount?.drive_type === 'openlist';
-  const providerLabel = isOpenList ? 'OpenList' : is115 ? '115 开放平台' : 'Mock';
+  const providerLabel = isOpenList
+    ? 'OpenList'
+    : isBaidu
+      ? '百度网盘'
+      : is115
+        ? '115 开放平台'
+        : 'Mock';
 
   return (
     <Modal
@@ -73,7 +80,7 @@ export function MountSettingsModal({
           {/* Read-only mount summary */}
           <div className="space-y-1.5 rounded-lg border border-border-subtle bg-surface-subtle px-3 py-2.5">
             <div className="flex items-center gap-2">
-              <Badge variant={isOpenList ? 'info' : is115 ? 'accent' : 'mono'}>
+              <Badge variant={isOpenList || isBaidu ? 'info' : is115 ? 'accent' : 'mono'}>
                 {providerLabel}
               </Badge>
               <span className="truncate text-[13px] font-medium text-ink-primary">

@@ -35,14 +35,27 @@ _RESOLUTION_RANK: dict[str, int] = {
 
 
 @dataclass(slots=True, frozen=True)
+class _CachedDirectTarget:
+    url: str
+    proxy_stream: bool = False
+    required_headers: dict[str, str] | None = None
+
+
+@dataclass(slots=True, frozen=True)
 class ResolvedStream:
-    """Resolved 302 direct playback link and metadata."""
+    """Resolved direct playback link and metadata."""
 
     url: str
     media_source_id: str
     drive_account_id: str
     cache_hit: bool
     container: str | None
+    proxy_stream: bool = False
+    required_headers: dict[str, str] | None = None
+    file_size: int | None = None
+
+
+ResolvedDirectUrl = ResolvedStream
 
 
 def _source_sort_key(mf: MediaFile) -> tuple[int, str]:
@@ -68,7 +81,7 @@ class PlaybackService:
         self._cipher = cipher
         self._default_ttl = float(redirect_cache_ttl)
         self._mock_stream_url = mock_stream_url
-        self._cache: BoundedTTLCache[tuple[str, str, str], str] = BoundedTTLCache(
+        self._cache: BoundedTTLCache[tuple[str, str, str], _CachedDirectTarget] = BoundedTTLCache(
             maxsize=cache_max_entries,
             default_ttl=self._default_ttl,
         )
@@ -158,6 +171,7 @@ class PlaybackService:
             ext_hash = mf.external_file_id_hash
             source_id = mf.id
             container = mf.container
+            file_size = int(mf.file_size) if mf.file_size is not None else None
 
             cache_key = (account_id, ext_hash, sanitized_ua)
             cached = self._cache.get(cache_key)
@@ -166,19 +180,24 @@ class PlaybackService:
                     "302 cache HIT item=%s source=%s url=%s",
                     item_id,
                     source_id,
-                    redact_url(cached),
+                    redact_url(cached.url),
                 )
                 return ResolvedStream(
-                    url=cached,
+                    url=cached.url,
                     media_source_id=source_id,
                     drive_account_id=account_id,
                     cache_hit=True,
                     container=container,
+                    proxy_stream=cached.proxy_stream,
+                    required_headers=(
+                        dict(cached.required_headers) if cached.required_headers else None
+                    ),
+                    file_size=file_size,
                 )
 
             account_snapshot = DriveAccountSnapshot.from_account(account)
 
-        async def _fetch_upstream() -> str:
+        async def _fetch_upstream() -> _CachedDirectTarget:
             provider = await create_managed_provider(
                 self._session_factory,
                 self._cipher,
@@ -208,8 +227,15 @@ class PlaybackService:
             else:
                 effective_ttl = self._default_ttl
 
+            cached_target = _CachedDirectTarget(
+                url=validated_url,
+                proxy_stream=bool(result.proxy_stream),
+                required_headers=(
+                    dict(result.required_headers) if result.required_headers else None
+                ),
+            )
             if effective_ttl > 0:
-                self._cache.set(cache_key, validated_url, ttl=effective_ttl)
+                self._cache.set(cache_key, cached_target, ttl=effective_ttl)
 
             logger.debug(
                 "302 cache MISS item=%s source=%s ttl=%.0fs url=%s",
@@ -218,16 +244,21 @@ class PlaybackService:
                 max(0.0, effective_ttl),
                 redact_url(validated_url),
             )
-            return validated_url
+            return cached_target
 
-        url = await self._singleflight.do(cache_key, _fetch_upstream, timeout=30.0)
+        target = await self._singleflight.do(cache_key, _fetch_upstream, timeout=30.0)
 
         return ResolvedStream(
-            url=url,
+            url=target.url,
             media_source_id=source_id,
             drive_account_id=account_id,
             cache_hit=False,
             container=container,
+            proxy_stream=target.proxy_stream,
+            required_headers=(
+                dict(target.required_headers) if target.required_headers else None
+            ),
+            file_size=file_size,
         )
 
     def cache_stats(self) -> dict[str, Any]:

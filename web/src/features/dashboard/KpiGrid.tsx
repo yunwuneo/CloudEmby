@@ -11,7 +11,19 @@ interface KpiGridProps {
 export function KpiGrid({ counts, cache, drives }: KpiGridProps) {
   const ttlMinutes = Math.round(cache.ttl_seconds / 60);
   const enabledTypes = Array.from(
-    new Set(drives.filter((d) => d.is_enabled).map((d) => (d.provider_type === 'openlist' ? 'OpenList' : d.provider_type === 'mock' ? 'Mock' : '115'))),
+    new Set(
+      drives
+        .filter((d) => d.is_enabled)
+        .map((d) =>
+          d.provider_type === 'openlist'
+            ? 'OpenList'
+            : d.provider_type === 'mock'
+              ? 'Mock'
+              : d.provider_type === 'baidu_netdisk'
+                ? '百度网盘'
+                : '115',
+        ),
+    ),
   );
   const hasCacheRequests = cache.hit_rate !== null && cache.hits + cache.misses > 0;
   const hitRateDisplay =

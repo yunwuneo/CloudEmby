@@ -59,6 +59,7 @@ class DirectUrlResult:
     url: str
     expires_in_seconds: int | None = None
     required_headers: dict[str, str] | None = None
+    proxy_stream: bool = False
 
 
 @dataclass(slots=True, frozen=True)
