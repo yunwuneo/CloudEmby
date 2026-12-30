@@ -6,9 +6,12 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import posixpath
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from typing import Any, Literal
 
 from sqlalchemy import select, update
@@ -28,9 +31,14 @@ from cloudemby.db.models.drive import DriveAccount, DriveDirectory
 from cloudemby.db.models.library import Library, LibraryMount
 from cloudemby.db.models.media import MediaFile, MediaItem
 from cloudemby.db.models.scrape import ScrapeDirectoryCache, ScrapeTask
+from cloudemby.db.session import run_with_sqlite_retry
 from cloudemby.providers.base import DriveError, DriveFileRef
 from cloudemby.providers.factory import DriveAccountSnapshot, create_managed_provider
-from cloudemby.scanner.parser import parse_media_path
+from cloudemby.scanner.parser import (
+    parse_media_path,
+    resolve_movie_root_dir,
+    resolve_series_root_dir,
+)
 from cloudemby.scraper.config import ScraperRuntimeConfig, load_scraper_config
 from cloudemby.scraper.llm import LlmError, OpenAICompatibleLlmClient
 from cloudemby.scraper.merge import merge_media_items
@@ -53,11 +61,14 @@ from cloudemby.scraper.tmdb import (
 
 logger = logging.getLogger(__name__)
 
-_SEASON_DIR_RE = re.compile(
-    r"^(?:specials?|(?:season|s|第)\s*0*(\d{1,2}|[一二三四五六七八九十]{1,3})\s*(?:季)?)$",
-    re.IGNORECASE,
-)
 _AUTH_CIRCUIT_BREAKER_THRESHOLD = 2
+_MAX_TMDB_SEARCHES_PER_ITEM = 6
+_MAX_NFO_PER_DIR = 2
+_MAX_NFO_TOTAL_DOWNLOADS = 3
+_MAX_SAMPLE_PATHS = 5
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_LATIN_ALNUM_RE = re.compile(r"[a-z0-9]")
+_LATIN_ALPHA_RE = re.compile(r"[A-Za-z]")
 
 
 class ScraperConfigError(ValueError):
@@ -92,47 +103,339 @@ def compute_scrape_status(item: MediaItem) -> Literal["scraped", "unscraped", "f
     return "unscraped"
 
 
+def _compact_token(norm: str) -> str:
+    return norm.replace(" ", "")
+
+
+def _meets_min_substantive_length(norm: str) -> bool:
+    compact = _compact_token(norm)
+    if not compact:
+        return False
+    if len(_CJK_CHAR_RE.findall(compact)) >= 2:
+        return True
+    return len(_LATIN_ALNUM_RE.findall(compact)) >= 4
+
+
+def _bigram_dice(a: str, b: str) -> float:
+    if len(a) < 2 or len(b) < 2:
+        return 0.0
+    a_bg: dict[str, int] = {}
+    for i in range(len(a) - 1):
+        bg = a[i : i + 2]
+        a_bg[bg] = a_bg.get(bg, 0) + 1
+    b_bg: dict[str, int] = {}
+    for i in range(len(b) - 1):
+        bg = b[i : i + 2]
+        b_bg[bg] = b_bg.get(bg, 0) + 1
+    overlap = sum(min(cnt, b_bg.get(bg, 0)) for bg, cnt in a_bg.items())
+    total = (len(a) - 1) + (len(b) - 1)
+    return (2.0 * overlap / total) if total > 0 else 0.0
+
+
+def _token_jaccard(a_norm: str, b_norm: str) -> float:
+    a_toks = set(a_norm.split())
+    b_toks = set(b_norm.split())
+    if not a_toks or not b_toks:
+        return 0.0
+    return len(a_toks & b_toks) / len(a_toks | b_toks)
+
+
+_SUBTITLE_SEGMENT_SPLIT_RE = re.compile(r"[：:·—]|(?:\s+-\s+)")
+
+
+def _pair_title_score(ref_raw: str, cand_raw: str | None) -> int:
+    if not cand_raw:
+        return 0
+    ref_norm = normalize_match_token(ref_raw)
+    cand_norm = normalize_match_token(cand_raw)
+    if not ref_norm or not cand_norm:
+        return 0
+    ref_compact = _compact_token(ref_norm)
+    cand_compact = _compact_token(cand_norm)
+    if ref_norm == cand_norm or (ref_compact and ref_compact == cand_compact):
+        return 100
+
+    best = 0
+    # Exact match against a subtitle segment (e.g. `鬼怪` in `孤单又灿烂的神：鬼怪`)
+    if _meets_min_substantive_length(ref_norm) and _SUBTITLE_SEGMENT_SPLIT_RE.search(cand_raw):
+        for seg in _SUBTITLE_SEGMENT_SPLIT_RE.split(cand_raw):
+            seg_compact = _compact_token(normalize_match_token(seg))
+            if seg_compact and seg_compact == ref_compact:
+                best = max(best, 75)
+                break
+
+    if ref_compact and cand_compact:
+        if len(ref_compact) <= len(cand_compact):
+            shorter_c, longer_c, shorter_n = ref_compact, cand_compact, ref_norm
+        else:
+            shorter_c, longer_c, shorter_n = cand_compact, ref_compact, cand_norm
+        if _meets_min_substantive_length(shorter_n) and shorter_c in longer_c:
+            ratio = len(shorter_c) / len(longer_c)
+            best = max(best, max(45, min(80, int(round(45 + ratio * 35)))))
+
+    if best > 0:
+        return best
+
+    if not (_meets_min_substantive_length(ref_norm) and _meets_min_substantive_length(cand_norm)):
+        return 0
+    sim = max(
+        _bigram_dice(ref_compact, cand_compact),
+        _token_jaccard(ref_norm, cand_norm),
+        SequenceMatcher(None, ref_compact, cand_compact).ratio(),
+    )
+    if sim >= 0.45:
+        return int(sim * 75)
+    return 0
+
+
+def _is_primarily_latin(text: str) -> bool:
+    if not text:
+        return False
+    return len(_CJK_CHAR_RE.findall(text)) == 0 and len(_LATIN_ALPHA_RE.findall(text)) >= 2
+
+
+def _extract_middle_dot_prefix(title: str) -> str | None:
+    if "·" not in title:
+        return None
+    head, tail = title.split("·", 1)
+    head = head.strip()
+    tail = tail.strip()
+    if len(_CJK_CHAR_RE.findall(head)) >= 2 and len(_CJK_CHAR_RE.findall(tail)) >= 2:
+        return head
+    return None
+
+
+def _dedupe_titles(titles: Sequence[str | None]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for raw in titles:
+        if not raw:
+            continue
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        key = normalize_match_token(cleaned) or cleaned.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(cleaned)
+    return result
+
+
+def _score_best_candidate(
+    candidates: list[TmdbCandidate],
+    query_title: str,
+    target_year: int | None,
+    *,
+    reference_titles: Sequence[str] | None = None,
+    year_is_season_year: bool = False,
+    min_title_score: int = 35,
+    exact_year_min_title_score: int | None = None,
+) -> tuple[TmdbCandidate, int, int] | None:
+    if not candidates:
+        return None
+
+    refs = _dedupe_titles([query_title, *(reference_titles or ())])
+    if not refs:
+        return None
+
+    raw_title_scores: list[int] = []
+    orig_norms: list[str] = []
+    for cand in candidates:
+        t_score = 0
+        for ref in refs:
+            s_title = _pair_title_score(ref, cand.title)
+            s_orig = _pair_title_score(ref, cand.original_title)
+            t_score = max(t_score, s_title, s_orig)
+        raw_title_scores.append(t_score)
+        orig_norms.append(normalize_match_token(cand.original_title or ""))
+
+    # Same-work TMDB duplicate protection: if two candidates share the exact same
+    # original_title and year (±1), propagate the highest title_score across the group
+    # so a 2-vote duplicate under an alternate translation never beats the canonical entry.
+    effective_title_scores = list(raw_title_scores)
+    for i, orig_i in enumerate(orig_norms):
+        if not orig_i:
+            continue
+        yi = candidates[i].year
+        for j, orig_j in enumerate(orig_norms):
+            if i == j or orig_j != orig_i:
+                continue
+            yj = candidates[j].year
+            if yi is not None and yj is not None and abs(yi - yj) > 1:
+                continue
+            if raw_title_scores[j] > effective_title_scores[i]:
+                effective_title_scores[i] = raw_title_scores[j]
+
+    best_cand: TmdbCandidate | None = None
+    best_title_score = -1
+    best_total_score = -10_000
+    best_rank: tuple[int, int, int] = (-10_000, -1, -10_000)
+
+    for idx, cand in enumerate(candidates):
+        title_score = effective_title_scores[idx]
+
+        year_score = 0
+        exact_year_hit = False
+        if target_year is not None and cand.year is not None:
+            if year_is_season_year:
+                if cand.year == target_year:
+                    year_score = 20
+                    exact_year_hit = True
+                elif cand.year < target_year and (target_year - cand.year) <= 6:
+                    year_score = 10
+                elif cand.year > target_year + 1:
+                    year_score = -30
+            else:
+                diff = abs(cand.year - target_year)
+                if diff == 0:
+                    year_score = 30
+                    exact_year_hit = True
+                elif diff == 1:
+                    year_score = 15
+                elif diff == 2:
+                    year_score = 0
+                elif diff > 3:
+                    year_score = -30
+
+        required_title = (
+            exact_year_min_title_score
+            if (exact_year_hit and exact_year_min_title_score is not None)
+            else min_title_score
+        )
+        base_score = title_score + year_score
+        if title_score < required_title or base_score <= 0:
+            continue
+
+        # Authority bonus (bounded log scale) only after clearing the title confidence gate
+        vote_bonus = (
+            min(25, int(math.log10(cand.vote_count + 1) * 7)) if cand.vote_count > 0 else 0
+        )
+        pop_bonus = (
+            min(10, int(math.log10(cand.popularity + 1.0) * 6)) if cand.popularity > 0 else 0
+        )
+        total_score = base_score + vote_bonus + pop_bonus
+
+        rank = (total_score, title_score, -idx)
+        if rank > best_rank:
+            best_rank = rank
+            best_cand = cand
+            best_title_score = title_score
+            best_total_score = total_score
+
+    if best_cand is None:
+        return None
+    return best_cand, best_title_score, best_total_score
+
+
 def _select_best_candidate(
     candidates: list[TmdbCandidate],
     query_title: str,
     target_year: int | None,
+    *,
+    reference_titles: Sequence[str] | None = None,
+    year_is_season_year: bool = False,
+    min_title_score: int = 35,
 ) -> TmdbCandidate | None:
-    if not candidates:
+    scored = _score_best_candidate(
+        candidates,
+        query_title,
+        target_year,
+        reference_titles=reference_titles,
+        year_is_season_year=year_is_season_year,
+        min_title_score=min_title_score,
+    )
+    return scored[0] if scored is not None else None
+
+
+_NOISE_ALIAS_QUERY_RE = re.compile(
+    r"^(?:sample|test|temp|tmp|unknown|untitled|video|movie|show|tv|series|episode|"
+    r"disc\s*\d+|cd\s*\d+|part\s*\d+|测试|新建文件夹|未命名)$",
+    re.IGNORECASE,
+)
+
+
+def _is_valid_alias_query(query: str) -> bool:
+    norm = normalize_match_token(query)
+    if not _meets_min_substantive_length(norm):
+        return False
+    compact = _compact_token(norm)
+    if compact.isdigit():
+        return False
+    return not _NOISE_ALIAS_QUERY_RE.fullmatch(norm)
+
+
+def _pick_exact_year_alias_candidate(
+    candidates: list[TmdbCandidate],
+    query: str,
+    target_year: int | None,
+) -> TmdbCandidate | None:
+    if target_year is None or not candidates or not _is_valid_alias_query(query):
         return None
-    if len(candidates) == 1:
-        return candidates[0]
+    if len(candidates) <= 3 and candidates[0].year == target_year:
+        exact_year_matches = [c for c in candidates if c.year == target_year]
+        if len(exact_year_matches) == 1:
+            return candidates[0]
+    return None
 
-    norm_q = normalize_match_token(query_title)
-    best: TmdbCandidate = candidates[0]
-    best_score: tuple[int, int] = (-10_000, 0)
 
-    for idx, cand in enumerate(candidates):
-        score = 0
-        norm_title = normalize_match_token(cand.title)
-        norm_orig = normalize_match_token(cand.original_title)
-        if norm_q and (norm_title == norm_q or norm_orig == norm_q):
-            score += 100
-        elif norm_q and (
-            (norm_title and (norm_q in norm_title or norm_title in norm_q))
-            or (norm_orig and (norm_q in norm_orig or norm_orig in norm_q))
-        ):
-            score += 40
+class _SearchBudget:
+    __slots__ = ("remaining",)
 
-        if target_year is not None and cand.year is not None:
-            diff = abs(cand.year - target_year)
-            if diff == 0:
-                score += 30
-            elif diff == 1:
-                score += 10
-            elif diff > 3:
-                score -= 20
+    def __init__(self, remaining: int = _MAX_TMDB_SEARCHES_PER_ITEM) -> None:
+        self.remaining = remaining
 
-        rank = (score, -idx)
-        if rank > best_score:
-            best_score = rank
-            best = cand
+    def consume(self) -> bool:
+        if self.remaining <= 0:
+            return False
+        self.remaining -= 1
+        return True
 
-    return best
+
+def _pick_sample_paths(
+    rows: Sequence[tuple[str, str, bool]],
+    mount_root: str,
+    *,
+    limit: int = _MAX_SAMPLE_PATHS,
+) -> list[str]:
+    if not rows:
+        return []
+    available_rows = [r for r in rows if r[2]]
+    pool = available_rows if available_rows else list(rows)
+    norm_root = normalize_drive_path(mount_root)
+
+    def _to_rel(raw_path: str) -> str:
+        norm = normalize_drive_path(raw_path)
+        if norm_root != "/" and norm.startswith(norm_root + "/"):
+            return norm[len(norm_root) :].lstrip("/")
+        return norm.lstrip("/")
+
+    selected: list[str] = []
+    seen_dirs: set[str] = set()
+    seen_paths: set[str] = set()
+
+    # Pass 1: one representative file per distinct parent_dir_path
+    for f_path, p_dir, _avail in pool:
+        norm_dir = normalize_drive_path(p_dir)
+        rel = _to_rel(f_path)
+        if not rel or norm_dir in seen_dirs or rel in seen_paths:
+            continue
+        seen_dirs.add(norm_dir)
+        seen_paths.add(rel)
+        selected.append(rel)
+        if len(selected) >= limit:
+            return selected
+
+    # Pass 2: fill remaining slots with additional distinct paths
+    for f_path, _p_dir, _avail in pool:
+        rel = _to_rel(f_path)
+        if not rel or rel in seen_paths:
+            continue
+        seen_paths.add(rel)
+        selected.append(rel)
+        if len(selected) >= limit:
+            break
+    return selected
 
 
 def _to_cache_source(match_source: str) -> Literal["nfo", "rule", "llm", "manual"]:
@@ -187,9 +490,49 @@ class _ItemScrapeContext:
     file_path: str | None
     item_dir: str | None
     series_dir: str | None
+    movie_root_dir: str | None
     mount_root: str
     mount_roots: set[str]
     season_numbers: list[int]
+    sample_paths: list[str]
+    was_previously_scraped: bool = False
+
+
+def _build_dir_candidates(ctx: _ItemScrapeContext) -> list[str]:
+    """Build deduplicated dirs from logical root down to item_dir, strictly below mount_root."""
+    if not ctx.item_dir:
+        return []
+    norm_item = normalize_drive_path(ctx.item_dir)
+    raw_root = ctx.series_dir if ctx.item_type == "Series" else ctx.movie_root_dir
+    norm_root = normalize_drive_path(raw_root) if raw_root else norm_item
+
+    if norm_item == norm_root:
+        chain = [norm_root]
+    elif norm_root != "/" and norm_item.startswith(norm_root + "/"):
+        chain = []
+        cur = norm_item
+        for _ in range(16):
+            chain.append(cur)
+            if cur == norm_root:
+                break
+            parent = parent_drive_path(cur)
+            if parent == cur:
+                break
+            cur = parent
+        chain.reverse()
+    else:
+        chain = [norm_root, norm_item]
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for cand in chain:
+        norm = normalize_drive_path(cand)
+        if norm == "/" or norm == ctx.mount_root or norm in ctx.mount_roots:
+            continue
+        if norm not in seen:
+            seen.add(norm)
+            result.append(norm)
+    return result
 
 
 class ScraperService:
@@ -249,13 +592,16 @@ class ScraperService:
             return result.rowcount or 0
 
     async def _mark_task_failed(self, task_id: str, error_message: str) -> None:
-        async with self._session_factory() as session:
-            task = await session.get(ScrapeTask, task_id)
-            if task is not None and task.status in {"pending", "running"}:
-                task.status = "failed"
-                task.error_message = error_message[:1000]
-                task.finished_at = utcnow()
-                await session.commit()
+        async def _do_write() -> None:
+            async with self._session_factory() as session:
+                task = await session.get(ScrapeTask, task_id)
+                if task is not None and task.status in {"pending", "running"}:
+                    task.status = "failed"
+                    task.error_message = error_message[:1000]
+                    task.finished_at = utcnow()
+                    await session.commit()
+
+        await run_with_sqlite_retry(_do_write)
 
     def create_tmdb_client(self, cfg: ScraperRuntimeConfig) -> TmdbClient:
         return TmdbClient(
@@ -263,6 +609,13 @@ class ScraperService:
             credential=cfg.tmdb_credential,
             base_url=self._tmdb_base_url,
             rate_limiter=self._tmdb_rate_limiter,
+        )
+
+    def create_llm_client(self, cfg: ScraperRuntimeConfig) -> OpenAICompatibleLlmClient:
+        return OpenAICompatibleLlmClient(
+            base_url=cfg.llm_base_url,
+            api_key=cfg.llm_api_key,
+            model=cfg.llm_model,
         )
 
     async def _load_item_context(
@@ -285,6 +638,7 @@ class ScraperService:
 
         primary_file: MediaFile | None = None
         season_numbers: list[int] = []
+        sample_rows: list[tuple[str, str, bool]] = []
         if item.item_type == "Movie":
             primary_file = await session.scalar(
                 select(MediaFile)
@@ -292,37 +646,72 @@ class ScraperService:
                 .order_by(MediaFile.is_available.desc(), MediaFile.id.asc())
                 .limit(1)
             )
+            m_sample_rows = (
+                await session.execute(
+                    select(
+                        MediaFile.file_path,
+                        MediaFile.parent_dir_path,
+                        MediaFile.is_available,
+                    )
+                    .where(MediaFile.media_item_id == item.id)
+                    .order_by(MediaFile.is_available.desc(), MediaFile.id.asc())
+                    .limit(20)
+                )
+            ).all()
+            sample_rows = [(r[0], r[1], bool(r[2])) for r in m_sample_rows]
         else:
-            season_rows = (
+            season_nums_a = (
                 await session.scalars(
-                    select(MediaItem).where(
+                    select(MediaItem.season_number).where(
                         MediaItem.series_id == item.id,
                         MediaItem.item_type == "Season",
+                        MediaItem.season_number.is_not(None),
                     )
                 )
             ).all()
-            ep_rows = (
+            season_nums_b = (
                 await session.scalars(
-                    select(MediaItem)
+                    select(MediaItem.season_number).where(
+                        MediaItem.series_id == item.id,
+                        MediaItem.item_type == "Episode",
+                        MediaItem.season_number.is_not(None),
+                    )
+                )
+            ).all()
+            season_numbers = sorted(
+                {s for s in season_nums_a if s is not None}
+                | {s for s in season_nums_b if s is not None}
+            )
+            primary_file = await session.scalar(
+                select(MediaFile)
+                .join(MediaItem, MediaFile.media_item_id == MediaItem.id)
+                .where(
+                    MediaItem.series_id == item.id,
+                    MediaItem.item_type == "Episode",
+                )
+                .order_by(MediaFile.is_available.desc(), MediaFile.id.asc())
+                .limit(1)
+            )
+            s_sample_rows = (
+                await session.execute(
+                    select(
+                        MediaFile.file_path,
+                        MediaFile.parent_dir_path,
+                        MediaFile.is_available,
+                    )
+                    .join(MediaItem, MediaFile.media_item_id == MediaItem.id)
                     .where(
                         MediaItem.series_id == item.id,
                         MediaItem.item_type == "Episode",
                     )
-                    .order_by(MediaItem.season_number.asc(), MediaItem.episode_number.asc())
+                    .order_by(
+                        MediaFile.is_available.desc(),
+                        MediaItem.season_number.asc(),
+                        MediaFile.id.asc(),
+                    )
                 )
             ).all()
-            s_nums = {
-                s.season_number for s in season_rows if s.season_number is not None
-            } | {e.season_number for e in ep_rows if e.season_number is not None}
-            season_numbers = sorted(s_nums)
-            ep_ids = [e.id for e in ep_rows]
-            if ep_ids:
-                primary_file = await session.scalar(
-                    select(MediaFile)
-                    .where(MediaFile.media_item_id.in_(ep_ids))
-                    .order_by(MediaFile.is_available.desc(), MediaFile.id.asc())
-                    .limit(1)
-                )
+            sample_rows = [(r[0], r[1], bool(r[2])) for r in s_sample_rows]
 
         if primary_file is not None:
             mount_roots = {
@@ -344,12 +733,13 @@ class ScraperService:
         )
 
         series_dir = item_dir
+        movie_root_dir = item_dir
         if item.item_type == "Series" and item_dir and item_dir != "/":
-            base_seg = posixpath.basename(item_dir)
-            if _SEASON_DIR_RE.match(base_seg.strip()):
-                parent = parent_drive_path(item_dir)
-                if parent != item_dir:
-                    series_dir = parent
+            series_dir = resolve_series_root_dir(item_dir, mount_root)
+        elif item.item_type == "Movie" and item_dir and item_dir != "/":
+            movie_root_dir = resolve_movie_root_dir(item_dir, mount_root)
+
+        sample_paths = _pick_sample_paths(sample_rows, mount_root)
 
         return _ItemScrapeContext(
             item_id=item.id,
@@ -362,9 +752,12 @@ class ScraperService:
             file_path=file_path,
             item_dir=item_dir,
             series_dir=series_dir,
+            movie_root_dir=movie_root_dir,
             mount_root=mount_root,
             mount_roots=mount_roots,
             season_numbers=season_numbers,
+            sample_paths=sample_paths,
+            was_previously_scraped=item.tmdb_id is not None,
         )
 
     async def _try_read_nfo_from_drive(
@@ -374,12 +767,13 @@ class ScraperService:
         if not ctx.drive_account_id or not ctx.item_dir:
             return None
 
-        dir_candidates = [ctx.item_dir]
-        if ctx.item_type == "Series" and ctx.series_dir and ctx.series_dir != ctx.item_dir:
-            dir_candidates = [ctx.series_dir, ctx.item_dir]
+        dir_candidates = _build_dir_candidates(ctx)
+        if not dir_candidates:
+            return None
 
         account_snapshot: DriveAccountSnapshot | None = None
         selected_entries: list[dict[str, Any]] = []
+        seen_entry_paths: set[str] = set()
         async with self._session_factory() as session:
             account = await session.get(DriveAccount, ctx.drive_account_id)
             if account is None or not account.is_enabled:
@@ -414,13 +808,32 @@ class ScraperService:
                     item_type=ctx.item_type,
                     video_stem=video_stem,
                 )
-                if ordered:
-                    selected_entries = ordered
-                    break
+                dir_kept = 0
+                for entry in ordered:
+                    ext_id = str(entry.get("external_id") or "")
+                    path = str(entry.get("path") or "")
+                    if not ext_id or not path or path in seen_entry_paths:
+                        continue
+                    raw_size = entry.get("size")
+                    if (
+                        isinstance(raw_size, int)
+                        and not isinstance(raw_size, bool)
+                        and raw_size > MAX_NFO_BYTES
+                    ):
+                        logger.debug("Skipping oversized NFO %s (%d bytes)", path, raw_size)
+                        continue
+                    seen_entry_paths.add(path)
+                    selected_entries.append(entry)
+                    dir_kept += 1
+                    if dir_kept >= _MAX_NFO_PER_DIR:
+                        break
 
         if account_snapshot is None or not selected_entries:
             return None
 
+        accepted_types: set[str | None] = (
+            {"movie", None} if ctx.item_type == "Movie" else {"tv", None}
+        )
         provider = await create_managed_provider(
             self._session_factory,
             self._cipher,
@@ -428,37 +841,42 @@ class ScraperService:
             mock_stream_url=self._mock_stream_url,
         )
         try:
-            for entry in selected_entries[:2]:
+            downloads_attempted = 0
+            for entry in selected_entries:
+                if downloads_attempted >= _MAX_NFO_TOTAL_DOWNLOADS:
+                    break
                 ext_id = str(entry.get("external_id") or "")
                 path = str(entry.get("path") or "")
                 if not ext_id or not path:
-                    continue
-                raw_size = entry.get("size")
-                if (
-                    isinstance(raw_size, int)
-                    and not isinstance(raw_size, bool)
-                    and raw_size > MAX_NFO_BYTES
-                ):
-                    logger.debug("Skipping oversized NFO %s (%d bytes)", path, raw_size)
                     continue
                 file_ref = DriveFileRef(
                     external_id=ext_id,
                     path=path,
                     pick_code=entry.get("pick_code"),
                 )
+                downloads_attempted += 1
                 try:
                     raw_bytes = await provider.download_file(file_ref, max_bytes=MAX_NFO_BYTES)
                 except (DriveError, ValueError) as exc:
                     logger.debug("Skipping unreadable NFO %s: %s", path, exc)
                     continue
                 try:
-                    return parse_nfo_bytes(raw_bytes)
+                    parsed = parse_nfo_bytes(raw_bytes)
                 except NfoSecurityError as exc:
                     logger.warning("Rejected unsafe NFO XML %s: %s", path, exc)
                     return None
                 except ValueError as exc:
                     logger.debug("Skipping malformed NFO %s: %s", path, exc)
                     continue
+                if parsed.media_type not in accepted_types:
+                    logger.debug(
+                        "Discarding mismatched NFO %s (media_type=%r, expected for %s)",
+                        path,
+                        parsed.media_type,
+                        ctx.item_type,
+                    )
+                    continue
+                return parsed
         finally:
             await provider.aclose()
 
@@ -470,19 +888,16 @@ class ScraperService:
     ) -> tuple[int, str] | None:
         if not ctx.drive_account_id or not ctx.item_dir:
             return None
-        dir_candidates = [ctx.item_dir]
-        if ctx.item_type == "Series" and ctx.series_dir and ctx.series_dir != ctx.item_dir:
-            dir_candidates = [ctx.series_dir, ctx.item_dir]
+        dir_candidates = _build_dir_candidates(ctx)
+        if not dir_candidates:
+            return None
 
         async with self._session_factory() as session:
             for cand_dir in dir_candidates:
-                norm_cand = normalize_drive_path(cand_dir)
-                if norm_cand == "/" or norm_cand == ctx.mount_root or norm_cand in ctx.mount_roots:
-                    continue
                 row = await session.scalar(
                     select(ScrapeDirectoryCache).where(
                         ScrapeDirectoryCache.drive_account_id == ctx.drive_account_id,
-                        ScrapeDirectoryCache.dir_path_hash == sha256_hex(norm_cand),
+                        ScrapeDirectoryCache.dir_path_hash == sha256_hex(cand_dir),
                     )
                 )
                 if row is None:
@@ -503,6 +918,7 @@ class ScraperService:
         *,
         force: bool = False,
         use_dir_cache: bool = True,
+        llm_client: OpenAICompatibleLlmClient | None = None,
     ) -> tuple[int | None, str, ParsedNfoData | None, str | None]:
         """Run Three-Layer Funnel returning `(tmdb_id, match_source, nfo_data, error_msg)`."""
         # Layer 1a: Explicit {tmdb-12345} / [tmdbid=12345] tag on file/dir path
@@ -517,14 +933,16 @@ class ScraperService:
             if cached is not None:
                 return cached[0], cached[1], None, None
 
-        # Layer 1b: Sidecar .nfo (via defusedxml)
+        # Layer 1b: Sidecar .nfo (via defusedxml, media_type validated)
         nfo_data = await self._try_read_nfo_from_drive(ctx)
         if nfo_data is not None and nfo_data.tmdb_id is not None:
             return nfo_data.tmdb_id, "nfo", nfo_data, None
 
-        # Layer 1c: Filename / directory rules + TMDB search
+        # Layer 1c: Filename / directory rules + TMDB confidence-gated search
         query_title = ctx.title
         query_year = ctx.year
+        year_is_season_year = False
+        filename_title: str | None = None
         if ctx.file_path:
             ctype = "tvshows" if ctx.item_type == "Series" else "movies"
             parsed = parse_media_path(
@@ -534,38 +952,174 @@ class ScraperService:
             )
             if ctx.item_type == "Series":
                 query_title = parsed.series_title or ctx.title
-                query_year = parsed.series_year if parsed.series_year is not None else ctx.year
+                query_year = (
+                    parsed.series_year
+                    if (
+                        parsed.series_year is not None
+                        or (force and ctx.was_previously_scraped)
+                    )
+                    else ctx.year
+                )
+                year_is_season_year = bool(parsed.year_is_season_year)
+                filename_title = parsed.filename_title
             else:
                 query_title = parsed.title or ctx.title
-                query_year = parsed.year if parsed.year is not None else ctx.year
+                query_year = (
+                    parsed.year
+                    if (parsed.year is not None or (force and ctx.was_previously_scraped))
+                    else ctx.year
+                )
 
         if nfo_data is not None:
             if nfo_data.title:
                 query_title = nfo_data.title
             if nfo_data.year is not None:
                 query_year = nfo_data.year
+                year_is_season_year = False
 
-        async def _search_tmdb(title: str, year: int | None) -> TmdbCandidate | None:
+        attempted_searches: set[tuple[str, int | None, str]] = set()
+        search_results_cache: dict[tuple[str, int | None, str], list[TmdbCandidate]] = {}
+
+        async def _call_tmdb_search(
+            title: str,
+            year: int | None,
+            language: str,
+            budget: _SearchBudget,
+        ) -> list[TmdbCandidate] | None:
+            key = (normalize_match_token(title) or title.casefold(), year, language)
+            if key in attempted_searches:
+                return search_results_cache.get(key, [])
+            if not budget.consume():
+                return None
             if ctx.item_type == "Movie":
-                candidates = await tmdb_client.search_movies(
-                    title, year=year, language=cfg.tmdb_language
-                )
-                if not candidates and year is not None:
-                    candidates = await tmdb_client.search_movies(
-                        title, year=None, language=cfg.tmdb_language
-                    )
+                results = await tmdb_client.search_movies(title, year=year, language=language)
             else:
-                candidates = await tmdb_client.search_tv(
-                    title, year=year, language=cfg.tmdb_language
-                )
-                if not candidates and year is not None:
-                    candidates = await tmdb_client.search_tv(
-                        title, year=None, language=cfg.tmdb_language
-                    )
-            return _select_best_candidate(candidates, title, year)
+                results = await tmdb_client.search_tv(title, year=year, language=language)
+            attempted_searches.add(key)
+            search_results_cache[key] = results
+            return results
 
-        if query_title:
-            matched = await _search_tmdb(query_title, query_year)
+        async def _search_tmdb_with_fallback(
+            queries: Sequence[str],
+            year: int | None,
+            *,
+            season_year: bool,
+            reference_titles: Sequence[str],
+            budget: _SearchBudget,
+            allow_en_fallback: bool = False,
+            min_title_score: int = 35,
+            exact_year_min_title_score: int | None = None,
+            allow_exact_year_alias_recall: bool = False,
+        ) -> TmdbCandidate | None:
+            alias_fallback: TmdbCandidate | None = None
+            for q in queries:
+                if budget.remaining <= 0:
+                    break
+                if year is not None and not season_year:
+                    candidates = await _call_tmdb_search(q, year, cfg.tmdb_language, budget)
+                    if candidates is None:
+                        break
+                    hit = _score_best_candidate(
+                        candidates,
+                        q,
+                        year,
+                        reference_titles=reference_titles,
+                        year_is_season_year=False,
+                        min_title_score=min_title_score,
+                        exact_year_min_title_score=exact_year_min_title_score,
+                    )
+                    if hit is not None:
+                        return hit[0]
+                    if allow_exact_year_alias_recall and alias_fallback is None:
+                        alias_fallback = _pick_exact_year_alias_candidate(candidates, q, year)
+
+                    candidates_no_yr = await _call_tmdb_search(q, None, cfg.tmdb_language, budget)
+                    if candidates_no_yr is None:
+                        break
+                    hit = _score_best_candidate(
+                        candidates_no_yr,
+                        q,
+                        year,
+                        reference_titles=reference_titles,
+                        year_is_season_year=False,
+                        min_title_score=min_title_score,
+                        exact_year_min_title_score=exact_year_min_title_score,
+                    )
+                    if hit is not None:
+                        return hit[0]
+                else:
+                    candidates = await _call_tmdb_search(q, None, cfg.tmdb_language, budget)
+                    if candidates is None:
+                        break
+                    hit = _score_best_candidate(
+                        candidates,
+                        q,
+                        year,
+                        reference_titles=reference_titles,
+                        year_is_season_year=season_year,
+                        min_title_score=min_title_score,
+                        exact_year_min_title_score=exact_year_min_title_score,
+                    )
+                    if hit is not None:
+                        return hit[0]
+
+                if (
+                    allow_en_fallback
+                    and cfg.tmdb_language != "en-US"
+                    and _is_primarily_latin(q)
+                    and budget.remaining > 0
+                ):
+                    en_cands = await _call_tmdb_search(q, None, "en-US", budget)
+                    if en_cands is None:
+                        break
+                    hit = _score_best_candidate(
+                        en_cands,
+                        q,
+                        year,
+                        reference_titles=reference_titles,
+                        year_is_season_year=season_year,
+                        min_title_score=min_title_score,
+                        exact_year_min_title_score=exact_year_min_title_score,
+                    )
+                    if hit is not None:
+                        return hit[0]
+            return alias_fallback
+
+        total_budget = _SearchBudget(_MAX_TMDB_SEARCHES_PER_ITEM)
+        layer1_raw_queries: list[str | None] = [query_title]
+        if ctx.item_type == "Series" and filename_title:
+            layer1_raw_queries.append(filename_title)
+        if query_title and not cfg.is_llm_ready:
+            dot_prefix = _extract_middle_dot_prefix(query_title)
+            if dot_prefix:
+                layer1_raw_queries.append(dot_prefix)
+        layer1_queries = _dedupe_titles(layer1_raw_queries)
+        layer1_refs = _dedupe_titles(
+            [
+                *layer1_queries,
+                nfo_data.original_title if nfo_data else None,
+                filename_title,
+            ]
+        )
+
+        # When LLM is configured, reserve at least 3 search slots for Layer 2
+        if cfg.is_llm_ready:
+            l1_budget = _SearchBudget(min(3, total_budget.remaining))
+        else:
+            l1_budget = _SearchBudget(total_budget.remaining)
+        l1_initial = l1_budget.remaining
+
+        if layer1_queries:
+            matched = await _search_tmdb_with_fallback(
+                layer1_queries,
+                query_year,
+                season_year=year_is_season_year,
+                reference_titles=layer1_refs,
+                budget=l1_budget,
+                allow_en_fallback=False,
+                allow_exact_year_alias_recall=not cfg.is_llm_ready,
+            )
+            total_budget.remaining -= l1_initial - l1_budget.remaining
             if matched is not None:
                 return matched.tmdb_id, "tmdb", nfo_data, None
 
@@ -578,16 +1132,43 @@ class ScraperService:
                 rel_path = rel_path.lstrip("/")
             hint_type: Literal["movie", "tv"] = "tv" if ctx.item_type == "Series" else "movie"
             try:
-                async with OpenAICompatibleLlmClient(
-                    base_url=cfg.llm_base_url,
-                    api_key=cfg.llm_api_key,
-                    model=cfg.llm_model,
-                ) as llm:
-                    llm_res = await llm.parse_media_path(rel_path, hint_type=hint_type)
-            except LlmError as exc:
+                llm_cm: Any = (
+                    contextlib.nullcontext(llm_client)
+                    if llm_client is not None
+                    else self.create_llm_client(cfg)
+                )
+                async with llm_cm as llm:
+                    llm_res = await llm.parse_media_path(
+                        rel_path,
+                        hint_type=hint_type,
+                        sample_paths=ctx.sample_paths or None,
+                        season_numbers=ctx.season_numbers if ctx.item_type == "Series" else None,
+                    )
+            except (LlmError, ValueError) as exc:
                 return None, "filename", nfo_data, f"LLM 辅助解析失败：{exc}"
 
-            llm_match = await _search_tmdb(llm_res.title, llm_res.year)
+            llm_queries = _dedupe_titles(
+                [llm_res.title, llm_res.original_title, *llm_res.search_queries]
+            )[:5]
+            llm_refs = _dedupe_titles(
+                [
+                    *llm_queries,
+                    query_title,
+                    nfo_data.original_title if nfo_data else None,
+                    filename_title,
+                ]
+            )
+            llm_match = await _search_tmdb_with_fallback(
+                llm_queries,
+                llm_res.year,
+                season_year=False,
+                reference_titles=llm_refs,
+                budget=total_budget,
+                allow_en_fallback=True,
+                min_title_score=35,
+                exact_year_min_title_score=25,
+                allow_exact_year_alias_recall=True,
+            )
             if llm_match is not None:
                 return llm_match.tmdb_id, "llm", nfo_data, None
 
@@ -604,7 +1185,22 @@ class ScraperService:
     ) -> None:
         if not ctx.drive_account_id:
             return
-        raw_dir = ctx.series_dir if ctx.item_type == "Series" else ctx.item_dir
+        if ctx.item_type == "Series":
+            raw_dir = ctx.series_dir
+        else:
+            cand_root = ctx.movie_root_dir
+            if cand_root:
+                norm_cand_root = normalize_drive_path(cand_root)
+                if (
+                    norm_cand_root != "/"
+                    and norm_cand_root != ctx.mount_root
+                    and norm_cand_root not in ctx.mount_roots
+                ):
+                    raw_dir = cand_root
+                else:
+                    raw_dir = ctx.item_dir
+            else:
+                raw_dir = ctx.item_dir
         if not raw_dir:
             return
         norm_dir = normalize_drive_path(raw_dir)
@@ -623,25 +1219,34 @@ class ScraperService:
             or norm_dir == ctx.mount_root
             or norm_dir in ctx.mount_roots
         )
-        is_already_mixed = existing is not None and existing.scope_type == "mixed_directory"
 
-        # Detect flat/mixed directories hosting >= 2 distinct Movies or Series
+        # Detect flat/mixed directories hosting >= 2 distinct active Movies or Series,
+        # while allowing stale mixed_directory rows to self-heal when only 1 active item remains.
         has_multiple_items = False
-        if not is_root_or_mount and not is_already_mixed:
+        if not is_root_or_mount:
             if ctx.item_type == "Movie":
-                distinct_ids = set(
-                    (
-                        await session.scalars(
-                            select(MediaFile.media_item_id)
-                            .where(
-                                MediaFile.drive_account_id == ctx.drive_account_id,
-                                MediaFile.parent_dir_path == norm_dir,
-                                MediaFile.media_item_id.is_not(None),
-                            )
-                            .distinct()
+                movie_rows = (
+                    await session.execute(
+                        select(MediaFile.media_item_id)
+                        .join(MediaItem, MediaFile.media_item_id == MediaItem.id)
+                        .where(
+                            MediaFile.drive_account_id == ctx.drive_account_id,
+                            MediaFile.is_available.is_(True),
+                            MediaItem.library_id == ctx.library_id,
+                            MediaItem.is_available.is_(True),
+                            MediaFile.media_item_id.is_not(None),
+                            (MediaFile.parent_dir_path == norm_dir)
+                            | (
+                                MediaFile.parent_dir_path.like(
+                                    f"{escape_like_pattern(norm_dir)}/%",
+                                    escape="\\",
+                                )
+                            ),
                         )
-                    ).all()
-                )
+                        .distinct()
+                    )
+                ).all()
+                distinct_ids = {row[0] for row in movie_rows if row[0]}
             else:
                 ep_rows = (
                     await session.execute(
@@ -649,6 +1254,9 @@ class ScraperService:
                         .join(MediaFile, MediaFile.media_item_id == MediaItem.id)
                         .where(
                             MediaFile.drive_account_id == ctx.drive_account_id,
+                            MediaFile.is_available.is_(True),
+                            MediaItem.library_id == ctx.library_id,
+                            MediaItem.is_available.is_(True),
                             MediaItem.item_type == "Episode",
                             MediaItem.series_id.is_not(None),
                             (MediaFile.parent_dir_path == norm_dir)
@@ -666,10 +1274,12 @@ class ScraperService:
 
             if excluded_item_id:
                 distinct_ids.discard(excluded_item_id)
+            if len(distinct_ids) == 0 and existing is not None:
+                return
             if len(distinct_ids) >= 2:
                 has_multiple_items = True
 
-        if is_root_or_mount or is_already_mixed or has_multiple_items:
+        if is_root_or_mount or has_multiple_items:
             scope_type = "mixed_directory"
             cached_tmdb_id: int | None = None
             cached_media_type: str | None = None
@@ -712,10 +1322,9 @@ class ScraperService:
         force: bool = False,
     ) -> ScrapeItemOutcome:
         is_manual = match_source == "manual"
-        async with (
-            self._get_hydration_lock(ctx.library_id),
-            self._session_factory() as session,
-        ):
+
+        async def _do_hydrate() -> ScrapeItemOutcome:
+            async with self._session_factory() as session:
                 item = await session.get(MediaItem, ctx.item_id)
                 if item is None:
                     raise ScraperNotFoundError(f"媒体项不存在: {ctx.item_id}")
@@ -749,6 +1358,7 @@ class ScraperService:
                     merged = True
 
                 if not preserve_locked_winner:
+                    replace_stale_art = winner.tmdb_id != tmdb_id or is_manual or force
                     winner.tmdb_id = tmdb_id
                     winner.match_key = target_mk
                     winner.match_source = match_source
@@ -835,8 +1445,24 @@ class ScraperService:
                                 continue
                             s_detail = season_details.get(s_row.season_number)
                             if s_detail is None:
+                                if s_row.season_number == 0 and (
+                                    not s_row.title
+                                    or s_row.title.strip() in {"第 0 季", "Season 0"}
+                                ):
+                                    s_row.title = "特别篇"
+                                if replace_stale_art:
+                                    s_row.poster_path = series_detail.poster_url
+                                else:
+                                    s_row.poster_path = (
+                                        s_row.poster_path or series_detail.poster_url
+                                    )
+                                s_row.match_source = match_source
+                                s_row.image_tag = new_uuid32()[:12]
                                 continue
-                            s_row.title = s_detail.name or f"第 {s_row.season_number} 季"
+                            if s_row.season_number == 0 and not s_detail.name:
+                                s_row.title = "特别篇"
+                            else:
+                                s_row.title = s_detail.name or f"第 {s_row.season_number} 季"
                             s_row.overview = s_detail.overview
                             s_row.poster_path = s_detail.poster_url or series_detail.poster_url
                             s_row.premiere_date = s_detail.air_date
@@ -861,6 +1487,15 @@ class ScraperService:
                                 continue
                             ep_d = ep_lookup.get((ep_row.season_number, ep_row.episode_number))
                             if ep_d is None:
+                                if replace_stale_art:
+                                    ep_row.still_path = None
+                                if (
+                                    ep_row.runtime_ticks is None
+                                    and series_detail.runtime_ticks is not None
+                                ):
+                                    ep_row.runtime_ticks = series_detail.runtime_ticks
+                                    ep_row.runtime_source = "tmdb"
+                                ep_row.image_tag = new_uuid32()[:12]
                                 continue
                             if ep_d.name:
                                 ep_row.title = ep_d.name
@@ -891,6 +1526,9 @@ class ScraperService:
                     merged_from_item_id=merged_from_id,
                     succeeded=True,
                 )
+
+        async with self._get_hydration_lock(ctx.library_id):
+            return await run_with_sqlite_retry(_do_hydrate)
 
     async def _fetch_details_and_seasons(
         self,
@@ -933,12 +1571,15 @@ class ScraperService:
         return None, s_detail, seasons_map
 
     async def _record_scrape_failure(self, item_id: str, error_msg: str) -> None:
-        async with self._session_factory() as session:
-            item = await session.get(MediaItem, item_id)
-            if item is not None:
-                item.scrape_attempted_at = utcnow()
-                item.scrape_error = error_msg[:500]
-                await session.commit()
+        async def _do_write() -> None:
+            async with self._session_factory() as session:
+                item = await session.get(MediaItem, item_id)
+                if item is not None:
+                    item.scrape_attempted_at = utcnow()
+                    item.scrape_error = error_msg[:500]
+                    await session.commit()
+
+        await run_with_sqlite_retry(_do_write)
 
     async def _load_ready_config(self) -> ScraperRuntimeConfig:
         async with self._session_factory() as session:
@@ -957,6 +1598,7 @@ class ScraperService:
         raise_on_auth_error: bool = False,
         use_dir_cache: bool = True,
         tmdb_client: TmdbClient | None = None,
+        llm_client: OpenAICompatibleLlmClient | None = None,
     ) -> ScrapeItemOutcome:
         """Execute 3-layer funnel scrape for a single top-level Movie or Series."""
         cfg = await self._load_ready_config()
@@ -984,6 +1626,7 @@ class ScraperService:
                     active_client,
                     force=force,
                     use_dir_cache=use_dir_cache,
+                    llm_client=llm_client,
                 )
             except TmdbError as exc:
                 await self._record_scrape_failure(item_id, str(exc))
@@ -1221,37 +1864,45 @@ class ScraperService:
         *,
         force: bool,
     ) -> None:
-        async with self._session_factory() as session:
-            task = await session.get(ScrapeTask, task_id)
-            if task is None:
-                return
-            all_items = (
-                await session.scalars(
-                    select(MediaItem)
-                    .where(
-                        MediaItem.library_id == library_id,
-                        MediaItem.item_type.in_(("Movie", "Series")),
+        async def _init_task() -> tuple[list[str], int] | None:
+            async with self._session_factory() as session:
+                task = await session.get(ScrapeTask, task_id)
+                if task is None:
+                    return None
+                all_items = (
+                    await session.scalars(
+                        select(MediaItem)
+                        .where(
+                            MediaItem.library_id == library_id,
+                            MediaItem.item_type.in_(("Movie", "Series")),
+                            MediaItem.is_available.is_(True),
+                        )
+                        .order_by(MediaItem.date_added.asc(), MediaItem.id.asc())
                     )
-                    .order_by(MediaItem.date_added.asc(), MediaItem.id.asc())
-                )
-            ).all()
+                ).all()
 
-            if force:
-                skipped_locked = 0
-                targets = [item.id for item in all_items]
-            else:
-                skipped_locked = sum(1 for item in all_items if item.metadata_locked)
-                targets = [
-                    item.id
-                    for item in all_items
-                    if not item.metadata_locked and item.tmdb_id is None
-                ]
+                if force:
+                    skipped = 0
+                    item_ids = [item.id for item in all_items]
+                else:
+                    skipped = sum(1 for item in all_items if item.metadata_locked)
+                    item_ids = [
+                        item.id
+                        for item in all_items
+                        if not item.metadata_locked and item.tmdb_id is None
+                    ]
 
-            task.status = "running"
-            task.total_items = len(targets)
-            task.skipped_locked_items = skipped_locked
-            task.started_at = utcnow()
-            await session.commit()
+                task.status = "running"
+                task.total_items = len(item_ids)
+                task.skipped_locked_items = skipped
+                task.started_at = utcnow()
+                await session.commit()
+                return item_ids, skipped
+
+        init_res = await run_with_sqlite_retry(_init_task)
+        if init_res is None:
+            return
+        targets, skipped_locked = init_res
 
         processed = 0
         succeeded = 0
@@ -1259,19 +1910,60 @@ class ScraperService:
         consecutive_auth_errors = 0
         aborted_msg: str | None = None
 
+        async def _update_task_progress(
+            *,
+            status: str | None = None,
+            error_message: str | None = None,
+            mark_finished: bool = False,
+            only_if_active: bool = False,
+        ) -> None:
+            async def _do_update() -> None:
+                async with self._session_factory() as session:
+                    task = await session.get(ScrapeTask, task_id)
+                    if task is None:
+                        return
+                    if only_if_active and task.status not in {"pending", "running"}:
+                        return
+                    task.processed_items = processed
+                    task.succeeded_items = succeeded
+                    task.failed_items = failed
+                    task.skipped_locked_items = skipped_locked
+                    if status is not None:
+                        task.status = status
+                    if error_message is not None:
+                        task.error_message = error_message
+                    if mark_finished:
+                        task.finished_at = utcnow()
+                    await session.commit()
+
+            await run_with_sqlite_retry(_do_update)
+
         cfg = await self._load_ready_config()
-        async with self.create_tmdb_client(cfg) as shared_client:
+        shared_llm_client: OpenAICompatibleLlmClient | None = None
+        if cfg.is_llm_ready:
+            try:
+                shared_llm_client = self.create_llm_client(cfg)
+            except ValueError as exc:
+                logger.warning(
+                    "Skipping invalid LLM config for batch scrape %s: %s",
+                    task_id,
+                    exc,
+                )
+
+        async with contextlib.AsyncExitStack() as stack:
+            shared_client = await stack.enter_async_context(self.create_tmdb_client(cfg))
+            if shared_llm_client is not None:
+                shared_llm_client = await stack.enter_async_context(shared_llm_client)
+
             for target_id in targets:
                 async with self._session_factory() as session:
                     exists = await session.get(MediaItem, target_id)
-                    if exists is None:
-                        # Previously merged away during this batch
-                        processed += 1
-                        task = await session.get(ScrapeTask, task_id)
-                        if task is not None:
-                            task.processed_items = processed
-                            await session.commit()
-                        continue
+                    is_active = exists is not None and bool(exists.is_available)
+                if not is_active:
+                    # Previously merged away or marked unavailable during this batch
+                    processed += 1
+                    await _update_task_progress()
+                    continue
 
                 try:
                     outcome = await self.scrape_item(
@@ -1279,6 +1971,7 @@ class ScraperService:
                         force=force,
                         raise_on_auth_error=True,
                         tmdb_client=shared_client,
+                        llm_client=shared_llm_client,
                     )
                     consecutive_auth_errors = 0
                     if outcome.succeeded:
@@ -1296,7 +1989,14 @@ class ScraperService:
                         consecutive_auth_errors = 0
                 except Exception as exc:
                     logger.warning("Unexpected error scraping item %s: %s", target_id, exc)
-                    await self._record_scrape_failure(target_id, str(exc))
+                    try:
+                        await self._record_scrape_failure(target_id, str(exc))
+                    except Exception as rec_exc:
+                        logger.warning(
+                            "Failed to record scrape error for item %s: %s",
+                            target_id,
+                            rec_exc,
+                        )
                     failed += 1
                     consecutive_auth_errors = 0
 
@@ -1304,29 +2004,17 @@ class ScraperService:
                 if consecutive_auth_errors >= _AUTH_CIRCUIT_BREAKER_THRESHOLD:
                     aborted_msg = "TMDB 凭据鉴权连续失败（401/403），已触发熔断停止批量刮削"
 
-                async with self._session_factory() as session:
-                    task = await session.get(ScrapeTask, task_id)
-                    if task is not None:
-                        task.processed_items = processed
-                        task.succeeded_items = succeeded
-                        task.failed_items = failed
-                        task.skipped_locked_items = skipped_locked
-                        if aborted_msg:
-                            task.status = "failed"
-                            task.error_message = aborted_msg
-                            task.finished_at = utcnow()
-                        await session.commit()
+                await _update_task_progress(
+                    status="failed" if aborted_msg else None,
+                    error_message=aborted_msg,
+                    mark_finished=bool(aborted_msg),
+                )
 
                 if aborted_msg:
                     return
 
-        async with self._session_factory() as session:
-            task = await session.get(ScrapeTask, task_id)
-            if task is not None and task.status in {"pending", "running"}:
-                task.status = "succeeded"
-                task.processed_items = processed
-                task.succeeded_items = succeeded
-                task.failed_items = failed
-                task.skipped_locked_items = skipped_locked
-                task.finished_at = utcnow()
-                await session.commit()
+        await _update_task_progress(
+            status="succeeded",
+            mark_finished=True,
+            only_if_active=True,
+        )

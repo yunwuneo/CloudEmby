@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, timedelta
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from cloudemby.core.security import (
@@ -17,6 +19,10 @@ from cloudemby.core.security import (
 )
 from cloudemby.db.base import utcnow
 from cloudemby.db.models.user import User, UserToken
+from cloudemby.db.session import is_sqlite_lock_error
+
+logger = logging.getLogger(__name__)
+_LAST_USED_TOUCH_INTERVAL = timedelta(seconds=60)
 
 
 class AuthError(RuntimeError):
@@ -164,8 +170,14 @@ class AuthService:
             return None
 
         now = utcnow()
-        if token_row.expires_at is not None and token_row.expires_at <= now:
-            return None
+        if token_row.expires_at is not None:
+            expires_at = (
+                token_row.expires_at.replace(tzinfo=UTC)
+                if token_row.expires_at.tzinfo is None
+                else token_row.expires_at.astimezone(UTC)
+            )
+            if expires_at <= now:
+                return None
 
         user = await session.get(User, token_row.user_id)
         if user is None or not user.is_active:
@@ -173,8 +185,62 @@ class AuthService:
         if required_scope == "admin" and not user.is_admin:
             return None
 
-        token_row.last_used_at = now
-        await session.commit()
+        if token_row.last_used_at is None:
+            should_touch = True
+        else:
+            last_used = (
+                token_row.last_used_at.replace(tzinfo=UTC)
+                if token_row.last_used_at.tzinfo is None
+                else token_row.last_used_at.astimezone(UTC)
+            )
+            should_touch = (now - last_used) >= _LAST_USED_TOUCH_INTERVAL
+
+        if should_touch:
+            token_id = token_row.id
+            # Materialize scalar fields before expunge so a lock rollback cannot expire them.
+            _ = (
+                user.id,
+                user.username,
+                user.password_hash,
+                user.is_admin,
+                user.is_active,
+                user.created_at,
+                user.updated_at,
+            )
+            _ = (
+                token_row.id,
+                token_row.user_id,
+                token_row.token_hash,
+                token_row.token_scope,
+                token_row.client_name,
+                token_row.device_name,
+                token_row.device_id,
+                token_row.app_version,
+                token_row.last_used_at,
+                token_row.expires_at,
+                token_row.created_at,
+            )
+            if user in session:
+                session.expunge(user)
+            if token_row in session:
+                session.expunge(token_row)
+            try:
+                await session.execute(
+                    update(UserToken)
+                    .where(UserToken.id == token_id)
+                    .values(last_used_at=now)
+                )
+                await session.commit()
+            except OperationalError as exc:
+                if not is_sqlite_lock_error(exc):
+                    raise
+                await session.rollback()
+                logger.debug(
+                    "Skipped last_used_at update for token %s due to SQLite lock",
+                    token_id,
+                )
+            else:
+                token_row.last_used_at = now
         return user, token_row
 
     async def revoke_token(self, session: AsyncSession, raw_token: str) -> bool:

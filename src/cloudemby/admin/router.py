@@ -111,7 +111,7 @@ from cloudemby.db.models.library import Library, LibraryMount
 from cloudemby.db.models.media import MediaFile, MediaItem, MediaSubtitle
 from cloudemby.db.models.play_state import UserPlayState
 from cloudemby.db.models.scan import ScanTask
-from cloudemby.db.models.scrape import ScrapeTask
+from cloudemby.db.models.scrape import ScrapeDirectoryCache, ScrapeTask
 from cloudemby.db.models.system import SystemSetting
 from cloudemby.db.models.user import User, UserToken
 from cloudemby.providers.baidu import (
@@ -527,7 +527,14 @@ async def get_dashboard(
         )
         or 0
     )
-    subtitles_count = int(await session.scalar(select(func.count(MediaSubtitle.id))) or 0)
+    subtitles_count = int(
+        await session.scalar(
+            select(func.count(MediaSubtitle.id))
+            .join(MediaFile, MediaFile.id == MediaSubtitle.media_file_id)
+            .where(MediaFile.is_available.is_(True))
+        )
+        or 0
+    )
     users_count = int(await session.scalar(select(func.count(User.id))) or 0)
 
     drives = (
@@ -1948,6 +1955,9 @@ async def delete_mount(
     if mount is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="挂载目录不存在")
 
+    mount_drive_id = mount.drive_account_id
+    mount_root = normalize_drive_path(mount.root_path)
+
     affected_files = (
         await session.scalars(select(MediaFile).where(MediaFile.library_mount_id == mount_id))
     ).all()
@@ -1959,6 +1969,21 @@ async def delete_mount(
             affected_item_ids.add(mf.media_item_id)
 
     await session.delete(mount)
+    if mount_root == "/":
+        await session.execute(
+            delete(ScrapeDirectoryCache).where(
+                ScrapeDirectoryCache.drive_account_id == mount_drive_id
+            )
+        )
+    else:
+        escaped_prefix = escape_like_pattern(mount_root)
+        await session.execute(
+            delete(ScrapeDirectoryCache).where(
+                ScrapeDirectoryCache.drive_account_id == mount_drive_id,
+                (ScrapeDirectoryCache.dir_path == mount_root)
+                | ScrapeDirectoryCache.dir_path.like(f"{escaped_prefix}/%", escape="\\"),
+            )
+        )
     await session.flush()
     await _recompute_media_availability(session, affected_item_ids=affected_item_ids)
     await session.commit()
@@ -2293,6 +2318,7 @@ async def list_media(
     scrape_status: str | None = Query(default=None),
     q: str | None = Query(default=None),
     multi_source_only: bool = Query(default=False),
+    include_unavailable: bool = Query(default=False),
     sort: str = Query(default="date_added"),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
@@ -2300,6 +2326,8 @@ async def list_media(
     session: AsyncSession = Depends(get_admin_db),
 ) -> MediaListResponse:
     stmt = select(MediaItem)
+    if not include_unavailable:
+        stmt = stmt.where(MediaItem.is_available.is_(True))
     if library_id:
         stmt = stmt.where(MediaItem.library_id == library_id)
     if item_type:
@@ -2443,6 +2471,8 @@ async def list_media(
 async def _build_media_detail_response(
     session: AsyncSession,
     item_id: str,
+    *,
+    include_unavailable: bool = False,
 ) -> MediaDetailResponse:
     item = await session.scalar(
         select(MediaItem)
@@ -2484,19 +2514,26 @@ async def _build_media_detail_response(
 
     seasons_detail: list[SeasonDetail] = []
     if item.item_type == "Series":
+        season_stmt = select(MediaItem).where(
+            MediaItem.series_id == item.id,
+            MediaItem.item_type == "Season",
+        )
+        ep_stmt = (
+            select(MediaItem)
+            .where(MediaItem.series_id == item.id, MediaItem.item_type == "Episode")
+            .options(selectinload(MediaItem.files).selectinload(MediaFile.subtitles))
+        )
+        if item.is_available and not include_unavailable:
+            season_stmt = season_stmt.where(MediaItem.is_available.is_(True))
+            ep_stmt = ep_stmt.where(MediaItem.is_available.is_(True))
         seasons = (
             await session.scalars(
-                select(MediaItem)
-                .where(MediaItem.series_id == item.id, MediaItem.item_type == "Season")
-                .order_by(MediaItem.season_number.asc(), MediaItem.id.asc())
+                season_stmt.order_by(MediaItem.season_number.asc(), MediaItem.id.asc())
             )
         ).all()
         episodes = (
             await session.scalars(
-                select(MediaItem)
-                .where(MediaItem.series_id == item.id, MediaItem.item_type == "Episode")
-                .options(selectinload(MediaItem.files).selectinload(MediaFile.subtitles))
-                .order_by(MediaItem.season_number.asc(), MediaItem.episode_number.asc())
+                ep_stmt.order_by(MediaItem.season_number.asc(), MediaItem.episode_number.asc())
             )
         ).all()
         eps_by_season: dict[str, list[MediaItem]] = defaultdict(list)
@@ -2563,10 +2600,15 @@ async def _build_media_detail_response(
 @admin_router.get("/media/{item_id}", response_model=MediaDetailResponse)
 async def get_media_detail(
     item_id: str,
+    include_unavailable: bool = Query(default=False),
     _admin: AdminAuthContext = Depends(require_admin),
     session: AsyncSession = Depends(get_admin_db),
 ) -> MediaDetailResponse:
-    return await _build_media_detail_response(session, item_id)
+    return await _build_media_detail_response(
+        session,
+        item_id,
+        include_unavailable=include_unavailable,
+    )
 
 
 @admin_router.patch("/media/{item_id}", response_model=MediaDetailResponse)

@@ -16,7 +16,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from cloudemby.core.security import redact_url
-from cloudemby.core.text import validate_http_url
+from cloudemby.core.text import strip_invisible_chars, validate_http_url
 
 logger = logging.getLogger(__name__)
 
@@ -26,9 +26,27 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 _MAX_LLM_RESPONSE_BYTES = 65536
 _MAX_PROMPT_PATH_CHARS = 300
+_MAX_SEARCH_QUERIES = 5
+_MAX_SAMPLE_PATHS = 5
+_MAX_SAMPLE_PATH_CHARS = 200
+_MAX_SEASONS = 20
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _MULTI_SPACE_RE = re.compile(r"\s+")
-_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.IGNORECASE | re.DOTALL)
+_FENCE_MARKER_RE = re.compile(r"```(?:json)?", re.IGNORECASE)
+_TYPE_ALIASES: dict[str, Literal["movie", "tv"]] = {
+    "movie": "movie",
+    "film": "movie",
+    "cinema": "movie",
+    "tv": "tv",
+    "series": "tv",
+    "tvshow": "tv",
+    "tv_show": "tv",
+    "show": "tv",
+    "drama": "tv",
+    "anime": "tv",
+}
 
 _BLOCKED_METADATA_HOSTS = frozenset(
     {
@@ -44,10 +62,20 @@ _UNSPECIFIED_V4_NET = ipaddress.IPv4Network("0.0.0.0/8")
 _AWS_IPV6_IMDS_NET = ipaddress.IPv6Network("fd00:ec2::/32")
 
 _SYSTEM_PROMPT = (
-    "You are a media filename parser. Given a JSON object with a relative media file path "
-    "and hint_type, extract ONLY a single JSON object with keys: "
-    '{"type": "movie"|"tv", "title": "<clean title>", "year": <int|null>, '
-    '"season": <int|null>, "episode": <int|null>}. '
+    "You are a media filename and directory parser for Chinese/English/Japanese/Korean cloud "
+    "drives. Given a JSON input with `path`, `hint_type`, and optional `sample_paths` / "
+    "`seasons`, strip ads, fansub/release tags, quality/subtitle/edition wrapper folders, "
+    "stray single-letter prefixes (e.g. `H欢迎来龙餐馆` -> `欢迎来龙餐馆`), and season suffixes "
+    "in show folder names (e.g. `幸福伽菜子的快乐杀手生活S2（2026）` -> "
+    "`幸福伽菜子的快乐杀手生活`), "
+    "and expand common short aliases to official titles (e.g. `鬼怪` -> `孤单又灿烂的神：鬼怪`). "
+    "When `hint_type` is \"tv\", you MUST output the series-level canonical title and the "
+    "Season 1 premiere year (do NOT output Season 2/3 air years). "
+    "Return ONLY a single JSON object with keys: "
+    '{"type": "movie"|"tv", "title": "<canonical Chinese or primary title>", '
+    '"original_title": "<official original language title or null>", '
+    '"search_queries": ["<up to 4 prioritized TMDB search terms>"], '
+    '"year": <int|null>, "season": <int|null>, "episode": <int|null>}. '
     "Return JSON only, with no prose, no markdown fences, and no URLs."
 )
 
@@ -60,6 +88,13 @@ class LlmError(RuntimeError):
         self.status_code = status_code
 
 
+def _clean_llm_text(value: str, *, max_len: int = 200) -> str:
+    cleaned = strip_invisible_chars(value)
+    cleaned = _CTRL_CHARS_RE.sub(" ", cleaned)
+    cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
+    return cleaned[:max_len]
+
+
 class LlmParseResult(BaseModel):
     """Strictly validated structured output parsed from an LLM response."""
 
@@ -67,20 +102,84 @@ class LlmParseResult(BaseModel):
 
     type: Literal["movie", "tv"]
     title: str = Field(min_length=1, max_length=200)
+    original_title: str | None = Field(default=None, max_length=200)
+    search_queries: list[str] = Field(default_factory=list)
     year: int | None = Field(default=None, ge=1888, le=2100)
     season: int | None = Field(default=None, ge=0, le=200)
     episode: int | None = Field(default=None, ge=0, le=9999)
+
+    @field_validator("type", mode="before")
+    @classmethod
+    def _normalize_type(cls, value: object) -> object:
+        if isinstance(value, str):
+            norm = _MULTI_SPACE_RE.sub("_", value.strip().lower()).replace("-", "_")
+            if norm in _TYPE_ALIASES:
+                return _TYPE_ALIASES[norm]
+        return value
 
     @field_validator("title", mode="before")
     @classmethod
     def _clean_title(cls, value: object) -> str:
         if not isinstance(value, str):
             raise ValueError("title must be a string")
-        cleaned = _CTRL_CHARS_RE.sub(" ", value)
-        cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
+        cleaned = _clean_llm_text(value, max_len=200)
         if not cleaned:
             raise ValueError("title must not be empty")
-        return cleaned[:200]
+        return cleaned
+
+    @field_validator("original_title", mode="before")
+    @classmethod
+    def _clean_original_title(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("original_title must be a string or null")
+        cleaned = _clean_llm_text(value, max_len=200)
+        return cleaned or None
+
+    @field_validator("search_queries", mode="before")
+    @classmethod
+    def _clean_search_queries(cls, value: object) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            items: list[object] = [value]
+        elif isinstance(value, list):
+            items = value
+        else:
+            return []
+        result: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            if not isinstance(item, str):
+                continue
+            cleaned = _clean_llm_text(item, max_len=200)
+            if not cleaned:
+                continue
+            key = cleaned.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(cleaned)
+            if len(result) >= _MAX_SEARCH_QUERIES:
+                break
+        return result
+
+    @field_validator("year", mode="before")
+    @classmethod
+    def _normalize_year(cls, value: object) -> object:
+        if value is None or isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            stripped = strip_invisible_chars(value).strip()
+            if not stripped:
+                return None
+            if re.fullmatch(r"\d+", stripped):
+                return int(stripped)
+            return None
+        return value
 
 
 def _check_llm_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, raw_host: str) -> None:
@@ -156,34 +255,77 @@ def validate_llm_base_url(url: str) -> str:
     return cleaned.rstrip("/")
 
 
-def sanitize_prompt_path(relative_path: str) -> str:
-    """Strip control characters, collapse whitespace, and cap path length at 300 chars."""
-    cleaned = _CTRL_CHARS_RE.sub(" ", relative_path or "")
+def sanitize_prompt_path(relative_path: str, max_chars: int = _MAX_PROMPT_PATH_CHARS) -> str:
+    """Strip invisible/control characters, collapse whitespace, and cap path length."""
+    cleaned = strip_invisible_chars(relative_path or "")
+    cleaned = _CTRL_CHARS_RE.sub(" ", cleaned)
     cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
-    if len(cleaned) > _MAX_PROMPT_PATH_CHARS:
-        cleaned = cleaned[-_MAX_PROMPT_PATH_CHARS:]
+    if max_chars > 0 and len(cleaned) > max_chars:
+        cleaned = cleaned[-max_chars:]
     return cleaned
 
 
-def _extract_json_content(raw_content: str) -> dict[str, Any]:
-    text = raw_content.strip()
-    if text.startswith("```"):
-        text = _FENCE_RE.sub("", text).strip()
-    try:
-        parsed = json.loads(text)
-    except ValueError:
-        # Try locating the outermost JSON object if wrapped in minor prose
-        start = text.find("{")
-        end = text.rfind("}")
-        if start == -1 or end <= start:
-            raise LlmError("LLM returned non-JSON content") from None
+def _strip_reasoning_and_fences(raw_text: str) -> str:
+    text = _THINK_BLOCK_RE.sub(" ", raw_text)
+    text = _UNCLOSED_THINK_RE.sub(" ", text)
+    text = _FENCE_MARKER_RE.sub(" ", text)
+    return text.strip()
+
+
+def _iter_balanced_json_objects(text: str) -> list[dict[str, Any]]:
+    """Scan all valid top-level JSON objects using stdlib C-accelerated raw_decode."""
+    objs: list[dict[str, Any]] = []
+    last_close = text.rfind("}")
+    if last_close == -1:
+        return objs
+    decoder = json.JSONDecoder()
+    i = 0
+    recursion_errors = 0
+    while True:
+        start = text.find("{", i)
+        if start == -1 or start > last_close:
+            break
         try:
-            parsed = json.loads(text[start : end + 1])
-        except ValueError:
-            raise LlmError("LLM returned malformed JSON") from None
-    if not isinstance(parsed, dict):
-        raise LlmError("LLM returned non-object JSON")
-    return parsed
+            parsed, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            i = start + 1
+            continue
+        except RecursionError:
+            recursion_errors += 1
+            if recursion_errors >= 5:
+                break
+            i = start + 1
+            continue
+        if isinstance(parsed, dict):
+            objs.append(parsed)
+        i = end if end > start else start + 1
+    return objs
+
+
+def _extract_valid_result_from_text(
+    raw_text: str,
+) -> tuple[LlmParseResult | None, int, ValidationError | None]:
+    cleaned = _strip_reasoning_and_fences(raw_text)
+    if not cleaned:
+        return None, 0, None
+    objs = _iter_balanced_json_objects(cleaned)
+    if not objs:
+        return None, 0, None
+    last_err: ValidationError | None = None
+    for obj in reversed(objs):
+        try:
+            return LlmParseResult.model_validate(obj), len(objs), None
+        except ValidationError as exc:
+            last_err = exc
+    return None, len(objs), last_err
+
+
+def _extract_json_content(raw_content: str) -> dict[str, Any]:
+    cleaned = _strip_reasoning_and_fences(raw_content)
+    objs = _iter_balanced_json_objects(cleaned)
+    if not objs:
+        raise LlmError("LLM returned non-JSON content")
+    return objs[-1]
 
 
 class OpenAICompatibleLlmClient:
@@ -284,7 +426,7 @@ class OpenAICompatibleLlmClient:
         raw_bytes = b"".join(chunks)
         try:
             data = json.loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             raise LlmError("LLM returned invalid JSON payload", status_code=502) from None
         if not isinstance(data, dict):
             raise LlmError("LLM returned non-object JSON payload", status_code=502)
@@ -315,26 +457,59 @@ class OpenAICompatibleLlmClient:
         relative_path: str,
         *,
         hint_type: Literal["movie", "tv"],
+        sample_paths: list[str] | None = None,
+        season_numbers: list[int] | None = None,
     ) -> LlmParseResult:
-        """Extract clean `(type, title, year, season, episode)` from a messy relative path."""
+        """Extract clean structured metadata from a messy relative path and optional context."""
         safe_path = sanitize_prompt_path(relative_path)
         if not safe_path:
             raise LlmError("Empty path provided to LLM parser")
 
-        user_content = json.dumps(
-            {"path": safe_path, "hint_type": hint_type},
-            ensure_ascii=False,
-        )
-        payload = {
+        user_obj: dict[str, Any] = {"path": safe_path, "hint_type": hint_type}
+        if sample_paths:
+            cleaned_samples: list[str] = []
+            seen_samples: set[str] = set()
+            for raw_sample in sample_paths:
+                cleaned = sanitize_prompt_path(raw_sample, max_chars=_MAX_SAMPLE_PATH_CHARS)
+                if not cleaned or cleaned in seen_samples:
+                    continue
+                seen_samples.add(cleaned)
+                cleaned_samples.append(cleaned)
+                if len(cleaned_samples) >= _MAX_SAMPLE_PATHS:
+                    break
+            if cleaned_samples:
+                user_obj["sample_paths"] = cleaned_samples
+        if season_numbers:
+            cleaned_seasons = sorted(
+                {
+                    s
+                    for s in season_numbers
+                    if isinstance(s, int) and not isinstance(s, bool) and 0 <= s <= 200
+                }
+            )[:_MAX_SEASONS]
+            if cleaned_seasons:
+                user_obj["seasons"] = cleaned_seasons
+
+        user_content = json.dumps(user_obj, ensure_ascii=False)
+        payload: dict[str, Any] = {
             "model": self._model,
             "messages": [
                 {"role": "system", "content": _SYSTEM_PROMPT},
                 {"role": "user", "content": user_content},
             ],
             "temperature": 0,
-            "max_tokens": 200,
+            "max_tokens": 1024,
+            "response_format": {"type": "json_object"},
         }
-        data = await self._post_chat_completions(payload)
+        try:
+            data = await self._post_chat_completions(payload)
+        except LlmError as exc:
+            if exc.status_code not in {400, 422}:
+                raise
+            retry_payload = dict(payload)
+            retry_payload.pop("response_format", None)
+            data = await self._post_chat_completions(retry_payload)
+
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
             raise LlmError("LLM response missing choices")
@@ -342,13 +517,35 @@ class OpenAICompatibleLlmClient:
         if not isinstance(first, dict):
             raise LlmError("LLM choice entry is invalid")
         message = first.get("message")
-        if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+        if not isinstance(message, dict):
+            raise LlmError("LLM choice missing message")
+
+        raw_content = message.get("content")
+        raw_reasoning = message.get("reasoning_content")
+        if not isinstance(raw_content, str) and not isinstance(raw_reasoning, str):
             raise LlmError("LLM choice missing message.content")
 
-        obj = _extract_json_content(message["content"])
-        try:
-            return LlmParseResult.model_validate(obj)
-        except ValidationError as exc:
+        content_str = raw_content if isinstance(raw_content, str) else ""
+        result, obj_count, last_err = _extract_valid_result_from_text(content_str)
+        if result is not None:
+            return result
+
+        # Fallback to reasoning_content only when content yielded no valid result.
+        if (
+            not _strip_reasoning_and_fences(content_str)
+            and isinstance(raw_reasoning, str)
+            and raw_reasoning.strip()
+        ):
+            r_result, r_count, r_err = _extract_valid_result_from_text(raw_reasoning)
+            if r_result is not None:
+                return r_result
+            obj_count = obj_count or r_count
+            last_err = last_err or r_err
+
+        if last_err is not None:
             raise LlmError(
-                f"LLM output failed schema validation: {exc.error_count()} error(s)"
+                f"LLM output failed schema validation: {last_err.error_count()} error(s)"
             ) from None
+        if obj_count == 0:
+            raise LlmError("LLM returned non-JSON content")
+        raise LlmError("LLM output did not contain a valid JSON result")
