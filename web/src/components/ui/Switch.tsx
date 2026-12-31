@@ -40,15 +40,15 @@ export function Switch({
         if (!disabled) onChange(!checked);
       }}
       className={cn(
-        'relative inline-flex h-[20px] w-[36px] shrink-0 items-center rounded-full border border-transparent transition-colors duration-150',
+        'relative inline-flex h-[18px] w-[32px] shrink-0 items-center rounded-full border border-transparent transition-colors duration-150',
         checked ? 'bg-accent' : 'bg-border-strong',
         disabled && 'opacity-45',
       )}
     >
       <span
         className={cn(
-          'pointer-events-none inline-block h-[14px] w-[14px] rounded-full bg-white shadow-sm transition-transform duration-150',
-          checked ? 'translate-x-[18px]' : 'translate-x-[2px]',
+          'pointer-events-none inline-block h-[14px] w-[14px] rounded-full bg-white transition-transform duration-150',
+          checked ? 'translate-x-[15px]' : 'translate-x-[1px]',
         )}
       />
     </button>
@@ -73,7 +73,7 @@ export function Switch({
           </label>
         )}
         {description && (
-          <div id={descriptionId} className="text-[12px] text-ink-muted leading-relaxed">
+          <div id={descriptionId} className="text-[12px] text-ink-muted leading-snug">
             {description}
           </div>
         )}

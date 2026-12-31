@@ -460,7 +460,55 @@ class AssetProxyService:
                 raise LookupError(f"MediaItem not found: {item_id}")
 
             raw_ref: str | None
-            if norm_type == "backdrop":
+            if item.item_type in {"Season", "Episode"}:
+                if norm_type == "backdrop":
+                    raw_ref = item.backdrop_path
+                elif norm_type == "thumb":
+                    raw_ref = item.still_path or item.backdrop_path
+                elif item.item_type == "Episode":
+                    raw_ref = item.still_path or item.poster_path
+                else:
+                    raw_ref = item.poster_path
+
+                if not raw_ref:
+                    parent_season: MediaItem | None = None
+                    if (
+                        item.item_type == "Episode"
+                        and item.parent_id
+                        and item.parent_id != item.series_id
+                    ):
+                        parent_season = await session.get(MediaItem, item.parent_id)
+                    series_lookup_id = item.series_id or (
+                        item.parent_id if item.item_type == "Season" else None
+                    )
+                    parent_series = (
+                        await session.get(MediaItem, series_lookup_id)
+                        if series_lookup_id
+                        else None
+                    )
+                    if norm_type in {"backdrop", "thumb"}:
+                        raw_ref = (
+                            (parent_series.backdrop_path if parent_series else None)
+                            or item.poster_path
+                            or (parent_season.poster_path if parent_season else None)
+                            or (parent_series.poster_path if parent_series else None)
+                            or item.still_path
+                            or item.backdrop_path
+                        )
+                    elif item.item_type == "Season":
+                        raw_ref = (
+                            (parent_series.poster_path if parent_series else None)
+                            or item.backdrop_path
+                            or (parent_series.backdrop_path if parent_series else None)
+                        )
+                    else:
+                        raw_ref = (
+                            (parent_season.poster_path if parent_season else None)
+                            or (parent_series.poster_path if parent_series else None)
+                            or item.backdrop_path
+                            or (parent_series.backdrop_path if parent_series else None)
+                        )
+            elif norm_type == "backdrop":
                 raw_ref = item.backdrop_path or item.poster_path or item.still_path
             elif norm_type == "thumb":
                 raw_ref = item.still_path or item.backdrop_path or item.poster_path
@@ -572,7 +620,9 @@ class AssetProxyService:
             )
         elif item_type == "Episode":
             accent_start, accent_end = "#4f46e5", "#0f766e"
-            badge = f"S{season_no or 1:02d}E{ep_no or 1:02d}"
+            badge_season = season_no if season_no is not None else 1
+            badge_ep = ep_no if ep_no is not None else 1
+            badge = f"S{badge_season:02d}E{badge_ep:02d}"
             subtitle = "CloudEmby Demo Series" if is_mock else "CloudEmby Series"
         else:
             accent_start, accent_end = "#6d28d9", "#0f766e"

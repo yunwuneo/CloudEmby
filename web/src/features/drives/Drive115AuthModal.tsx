@@ -6,6 +6,7 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  ChevronRight,
   RefreshCw,
   Smartphone,
 } from 'lucide-react';
@@ -63,6 +64,10 @@ export function Drive115AuthModal({
   const unfinishedSessionIdRef = useRef<string | null>(null);
   const handledSuccessRef = useRef(false);
   const closeTimerRef = useRef<number | null>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const mountedRef = useRef(true);
+  const startSeqRef = useRef(0);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -83,6 +88,7 @@ export function Drive115AuthModal({
   // Reset form state when modal opens/closes
   useEffect(() => {
     if (!open) {
+      startSeqRef.current += 1;
       clearCloseTimer();
       void cancelUnfinishedSession();
       setStep(1);
@@ -115,23 +121,28 @@ export function Drive115AuthModal({
 
   // Ensure cleanup on unmount
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      startSeqRef.current += 1;
       clearCloseTimer();
       void cancelUnfinishedSession();
     };
   }, [clearCloseTimer, cancelUnfinishedSession]);
 
-  const {
-    data: pollData,
-    error: pollError,
-  } = useQuery({
+  const { data: pollData, error: pollError } = useQuery({
     queryKey: ['drive-115-auth', session?.session_id],
     queryFn: () => api.drives.poll115AuthStatus(session!.session_id),
     enabled: open && step === 2 && !starting && Boolean(session?.session_id),
     refetchInterval: (query) => {
       const current = query.state.data;
       const status = current?.status;
-      if (status === 'authorized' || status === 'expired' || status === 'canceled' || status === 'failed') {
+      if (
+        status === 'authorized' ||
+        status === 'expired' ||
+        status === 'canceled' ||
+        status === 'failed'
+      ) {
         return false;
       }
       const exp = Date.parse(current?.expires_at ?? session?.expires_at ?? '');
@@ -188,11 +199,11 @@ export function Drive115AuthModal({
     void queryClient.invalidateQueries({ queryKey: ['dashboard'] });
     void queryClient.invalidateQueries({ queryKey: ['libraries'] });
 
-    const driveName = pollData?.drive?.name || name.trim() || '115 开放平台';
+    const driveName = pollData?.drive?.name || name.trim() || '115 网盘';
     toast.success(
       mode === 'reauth'
-        ? `「${driveName}」授权凭证已续期`
-        : `已绑定 115 开放平台「${driveName}」`,
+        ? `「${driveName}」已完成重新授权`
+        : `已连接 115 网盘「${driveName}」`,
     );
 
     if (pollData?.drive) {
@@ -208,15 +219,15 @@ export function Drive115AuthModal({
     const next: { name?: string; appId?: string } = {};
     const trimmedName = name.trim();
     if (!trimmedName) {
-      next.name = '请输入账号名称';
+      next.name = '请输入网盘名称';
     } else if (trimmedName.length > 128) {
-      next.name = '账号名称不能超过 128 个字符';
+      next.name = '网盘名称不能超过 128 个字符';
     }
 
     const trimmedAppId = appId.trim();
     if (mode === 'create') {
       if (!trimmedAppId) {
-        next.appId = '请输入 115 开放平台 AppID';
+        next.appId = '请输入 AppID';
       } else if (!APP_ID_REGEX.test(trimmedAppId)) {
         next.appId = 'AppID 仅支持字母、数字、下划线或短横线';
       }
@@ -230,6 +241,7 @@ export function Drive115AuthModal({
 
   const startAuthSession = async () => {
     if (starting || !validateStep1()) return;
+    const seq = ++startSeqRef.current;
     setStarting(true);
     setStartError(null);
     setSession(null);
@@ -237,6 +249,7 @@ export function Drive115AuthModal({
 
     try {
       await cancelUnfinishedSession();
+      if (seq !== startSeqRef.current || !openRef.current || !mountedRef.current) return;
       const clampedQps = Math.min(3.0, Math.max(0.5, Number(rateLimitQps.toFixed(1))));
       const res = await api.drives.start115Auth({
         drive_id: mode === 'reauth' ? (drive?.id ?? null) : null,
@@ -244,14 +257,21 @@ export function Drive115AuthModal({
         app_id: appId.trim() || null,
         rate_limit_qps: clampedQps,
       });
+      if (seq !== startSeqRef.current || !openRef.current || !mountedRef.current) {
+        void api.drives.cancel115Auth(res.session_id).catch(() => undefined);
+        return;
+      }
       unfinishedSessionIdRef.current = res.session_id;
       setSession(res);
       setNowTick(Date.now());
       setStep(2);
     } catch (err) {
-      setStartError(getErrorMessage(err, '生成授权二维码失败，请检查 AppID 或网络状态'));
+      if (seq !== startSeqRef.current || !openRef.current || !mountedRef.current) return;
+      setStartError(getErrorMessage(err, '生成二维码失败，请检查 AppID 或网络状态'));
     } finally {
-      setStarting(false);
+      if (seq === startSeqRef.current && openRef.current && mountedRef.current) {
+        setStarting(false);
+      }
     }
   };
 
@@ -262,6 +282,7 @@ export function Drive115AuthModal({
 
   const handleBackToStep1 = () => {
     if (effectiveStatus === 'authorized' || starting) return;
+    startSeqRef.current += 1;
     void cancelUnfinishedSession();
     setSession(null);
     setStartError(null);
@@ -270,23 +291,30 @@ export function Drive115AuthModal({
 
   const handleClose = () => {
     if (effectiveStatus === 'authorized') return;
+    startSeqRef.current += 1;
     void cancelUnfinishedSession();
     onClose();
   };
 
-  const step1Title =
-    mode === 'reauth' ? '重新扫码续期 115 开放平台' : '绑定 115 开放平台（官方 PKCE OAuth）';
+  const modalTitle =
+    step === 2
+      ? mode === 'reauth'
+        ? '重新授权 115 网盘'
+        : '手机扫码确认'
+      : mode === 'reauth'
+        ? '重新授权 115 网盘'
+        : '连接 115 网盘';
 
   const statusMessage =
     !session && startError
       ? startError
       : pollError
-        ? getErrorMessage(pollError, '轮询授权状态失败，请刷新二维码重试')
+        ? getErrorMessage(pollError, '获取授权状态失败，请刷新重试')
         : effectiveStatus === 'expired'
-          ? '二维码已过期，请点击刷新重新生成'
+          ? '二维码已过期，请刷新重试'
           : effectiveStatus === 'canceled'
-            ? '手机端已取消本次授权'
-            : pollData?.message || '授权失败，请刷新二维码重试';
+            ? '已在手机端取消授权'
+            : pollData?.message || '授权失败，请刷新重试';
 
   return (
     <Modal
@@ -298,21 +326,22 @@ export function Drive115AuthModal({
           ? !starting
           : !starting && effectiveStatus !== 'scanned' && effectiveStatus !== 'authorized'
       }
-      title={step === 1 ? step1Title : '手机 115 App 扫码授权'}
+      title={modalTitle}
       footer={
         step === 1 ? (
           <div className="flex w-full items-center justify-end gap-2">
-            <Button variant="ghost" onClick={handleClose} disabled={starting}>
+            <Button variant="ghost" size="sm" onClick={handleClose} disabled={starting}>
               取消
             </Button>
             <Button
               type="submit"
               form="drive-115-step1-form"
               variant="primary"
+              size="sm"
               loading={starting}
             >
-              <span>生成授权二维码</span>
-              <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span>生成二维码</span>
+              <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.65} />
             </Button>
           </div>
         ) : (
@@ -320,17 +349,17 @@ export function Drive115AuthModal({
             <Button
               variant="ghost"
               size="sm"
-              icon={<ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.75} />}
+              icon={<ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.65} />}
               onClick={handleBackToStep1}
               disabled={effectiveStatus === 'authorized' || starting}
             >
-              修改配置
+              返回修改
             </Button>
             <div className="flex items-center gap-2">
               <Button
                 variant="secondary"
                 size="sm"
-                icon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />}
+                icon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />}
                 loading={starting}
                 disabled={effectiveStatus === 'authorized'}
                 onClick={() => void startAuthSession()}
@@ -352,36 +381,36 @@ export function Drive115AuthModal({
     >
       <div className="space-y-4">
         {/* Compact step indicator */}
-        <div className="flex items-center gap-2.5 text-[12.5px]">
+        <div className="flex items-center gap-2.5 text-[12px]">
           <div className="flex items-center gap-1.5">
             <span
               className={cn(
-                'inline-flex h-5 w-5 items-center justify-center rounded-full border font-mono text-[11px] font-semibold',
+                'inline-flex h-5 w-5 items-center justify-center rounded-full font-mono text-[11px] font-medium tabular-nums',
                 step === 2
-                  ? 'border-status-ok-border bg-status-ok-bg text-status-ok-text'
-                  : 'border-accent-border bg-accent-soft text-accent-text',
+                  ? 'bg-status-ok-bg text-status-ok-text'
+                  : 'bg-accent-soft text-accent-text',
               )}
             >
-              {step === 2 ? <Check className="h-3 w-3" strokeWidth={2.5} /> : '1'}
+              {step === 2 ? <Check className="h-3 w-3" strokeWidth={1.65} /> : '1'}
             </span>
-            <span className={step === 1 ? 'font-medium text-ink-primary' : 'text-ink-secondary'}>
-              应用参数
+            <span className={step === 1 ? 'font-medium text-ink-primary' : 'text-ink-muted'}>
+              基本配置
             </span>
           </div>
-          <div className="h-px flex-1 bg-border-default" aria-hidden="true" />
+          <div className="h-px flex-1 bg-border-subtle" aria-hidden="true" />
           <div className="flex items-center gap-1.5">
             <span
               className={cn(
-                'inline-flex h-5 w-5 items-center justify-center rounded-full border font-mono text-[11px] font-semibold',
+                'inline-flex h-5 w-5 items-center justify-center rounded-full font-mono text-[11px] font-medium tabular-nums',
                 step === 2
-                  ? 'border-accent-border bg-accent-soft text-accent-text'
-                  : 'border-border-default bg-surface-subtle text-ink-muted',
+                  ? 'bg-accent-soft text-accent-text'
+                  : 'bg-surface-subtle text-ink-muted',
               )}
             >
               2
             </span>
             <span className={step === 2 ? 'font-medium text-ink-primary' : 'text-ink-muted'}>
-              手机扫码授权
+              手机扫码
             </span>
           </div>
         </div>
@@ -394,7 +423,7 @@ export function Drive115AuthModal({
             className="space-y-4"
           >
             <Input
-              label="账号名称"
+              label="名称"
               required
               data-autofocus={mode === 'create' ? true : undefined}
               value={name}
@@ -402,12 +431,12 @@ export function Drive115AuthModal({
               disabled={mode === 'reauth'}
               onChange={(e) => setName(e.target.value)}
               placeholder="例如：我的 115 主盘"
-              hint={mode === 'reauth' ? '续期模式保持原网盘名称不变。' : undefined}
+              hint={mode === 'reauth' ? '重新授权将沿用当前名称。' : undefined}
               error={fieldErrors.name}
             />
 
             <Input
-              label="115 开放平台 AppID (client_id)"
+              label="AppID"
               required={mode === 'create'}
               mono
               data-autofocus={mode === 'reauth' ? true : undefined}
@@ -415,101 +444,97 @@ export function Drive115AuthModal({
               onChange={(e) => setAppId(e.target.value)}
               placeholder={
                 mode === 'reauth'
-                  ? `已保存（${drive?.app_id_mask ?? '••••'}），留空复用原 AppID`
+                  ? `已存 ${drive?.app_id_mask ?? '••••'}，留空复用`
                   : '例如：10019xxxx'
               }
-              hint="在 115 开放平台开发者后台获取的应用 ID，无需填写 AppSecret。"
+              hint="在 115 开放平台获取的应用 ID，无需填写密钥。"
               error={fieldErrors.appId}
             />
 
-            <Slider
-              label="扫描限流阈值"
-              value={rateLimitQps}
-              min={0.5}
-              max={3.0}
-              step={0.1}
-              unit="QPS"
-              extraMeta="官方建议 ≤ 1.5 QPS"
-              hint="范围 0.5–3.0 QPS，默认 1.0 QPS 可稳定避免目录列举与换链风控。"
-              onChange={setRateLimitQps}
-            />
-
-            <div className="flex items-start gap-2.5 rounded-lg border border-border-default bg-surface-subtle px-3.5 py-2.5 text-[12px] leading-relaxed text-ink-secondary">
-              <Smartphone
-                className="mt-0.5 h-4 w-4 shrink-0 text-status-info-text"
-                strokeWidth={1.75}
-              />
-              <div>
-                <div className="font-medium text-ink-primary">115 多端登录提示</div>
-                <p className="mt-0.5 text-ink-muted">
-                  单个 AppID 最多同时保留 2 台设备授权，超出后最早登录设备的 Refresh Token 将被自动顶下线。
-                </p>
+            <details className="group border-t border-border-subtle pt-3">
+              <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[12.5px] font-medium text-ink-secondary hover:text-ink-primary select-none [&::-webkit-details-marker]:hidden">
+                <ChevronRight
+                  className="h-3.5 w-3.5 text-ink-muted transition-transform duration-150 group-open:rotate-90"
+                  strokeWidth={1.65}
+                />
+                <span>高级选项</span>
+              </summary>
+              <div className="mt-3">
+                <Slider
+                  label="请求频率限制"
+                  value={rateLimitQps}
+                  min={0.5}
+                  max={3.0}
+                  step={0.1}
+                  unit="QPS"
+                  hint="默认 1.0 QPS，建议不超过 1.5 QPS。"
+                  onChange={setRateLimitQps}
+                />
               </div>
-            </div>
+            </details>
+
+            <p className="flex items-start gap-2 text-[12px] leading-[18px] text-ink-muted">
+              <Smartphone className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+              <span>单个 AppID 最多同时保留 2 台设备登录，超出后较早设备将自动下线。</span>
+            </p>
 
             {startError && (
               <div
                 role="alert"
-                className="flex items-start gap-2 rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-2 text-[12px] text-status-danger-text"
+                className="flex items-start gap-2 text-[12px] leading-[18px] text-status-danger-text"
               >
-                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={2} />
-                <span className="min-w-0 break-words leading-snug">{startError}</span>
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                <span className="min-w-0 break-words">{startError}</span>
               </div>
             )}
           </form>
         ) : (
           <div className="space-y-4 py-1">
-            {/* QR code area with optical white quiet zone */}
+            {/* QR code area with pure white quiet zone in both light and dark modes */}
             <div className="flex flex-col items-center justify-center">
-              <div className="relative inline-flex items-center justify-center rounded-xl bg-white p-4 shadow-sm ring-1 ring-border-default">
+              <div className="relative inline-flex items-center justify-center rounded-lg border border-border-default bg-white p-4">
                 {effectiveStatus === 'authorized' ? (
-                  <div className="flex h-[220px] w-[220px] flex-col items-center justify-center gap-2.5 rounded-lg bg-surface-elevated p-4 text-center">
+                  <div className="flex h-[216px] w-[216px] flex-col items-center justify-center gap-2.5 rounded-md bg-surface-elevated p-4 text-center">
                     <CheckCircle2
-                      className="h-10 w-10 text-status-ok-text"
-                      strokeWidth={1.75}
+                      className="h-9 w-9 text-status-ok-text"
+                      strokeWidth={1.65}
                     />
-                    <p className="text-[13.5px] font-semibold text-ink-primary">
-                      授权成功
-                    </p>
-                    <p className="text-[12px] text-ink-muted">
-                      凭证已加密保存，正在返回列表…
-                    </p>
+                    <p className="text-[13.5px] font-semibold text-ink-primary">授权成功</p>
+                    <p className="text-[12px] text-ink-muted">凭据已保存，正在返回…</p>
                   </div>
                 ) : !session && starting ? (
-                  <div className="flex h-[220px] w-[220px] flex-col items-center justify-center gap-2.5 rounded-lg bg-surface-elevated p-4 text-center">
+                  <div className="flex h-[216px] w-[216px] flex-col items-center justify-center gap-2.5 rounded-md bg-surface-elevated p-4 text-center">
                     <RefreshCw
-                      className="h-7 w-7 animate-spin text-accent-text"
-                      strokeWidth={1.75}
+                      className="h-6 w-6 animate-spin text-ink-muted"
+                      strokeWidth={1.65}
                     />
-                    <p className="text-[12.5px] font-medium text-ink-secondary">
-                      正在生成授权二维码…
-                    </p>
+                    <p className="text-[12.5px] text-ink-secondary">正在生成二维码…</p>
                   </div>
                 ) : (
                   <>
-                    {session?.qr_image_data_url ? (
+                    {session?.qr_image_data_url?.startsWith('data:image/') ? (
                       <img
                         src={session.qr_image_data_url}
-                        width={220}
-                        height={220}
-                        alt="115 开放平台授权二维码"
+                        width={216}
+                        height={216}
+                        alt="115 网盘授权二维码"
                         className={cn(
-                          'h-[220px] w-[220px] select-none transition-opacity [image-rendering:pixelated]',
-                          effectiveStatus === 'scanned' && 'opacity-35',
+                          'h-[216px] w-[216px] select-none transition-opacity [image-rendering:pixelated]',
+                          effectiveStatus === 'scanned' && 'opacity-30',
                         )}
                       />
                     ) : (
-                      <div className="h-[220px] w-[220px] rounded-lg bg-surface-subtle" />
+                      <div className="h-[216px] w-[216px] rounded-md bg-surface-subtle" />
                     )}
 
                     {effectiveStatus === 'scanned' && (
                       <div className="absolute inset-0 flex items-center justify-center p-4">
-                        <div className="flex items-center gap-2 rounded-lg border border-status-info-border bg-surface-elevated/95 px-3.5 py-2 text-[12.5px] font-medium text-ink-primary shadow-md">
+                        <div className="flex items-center gap-2 rounded-lg border border-border-default bg-surface-elevated px-3.5 py-2 text-[12.5px] font-medium text-ink-primary shadow-float">
                           <Smartphone
                             className="h-4 w-4 shrink-0 text-status-info-text"
-                            strokeWidth={1.75}
+                            strokeWidth={1.65}
                           />
-                          <span>已扫码，请在手机端点击确认</span>
+                          <span>已扫码，请在手机确认</span>
                         </div>
                       </div>
                     )}
@@ -517,10 +542,10 @@ export function Drive115AuthModal({
                     {(effectiveStatus === 'expired' ||
                       effectiveStatus === 'canceled' ||
                       effectiveStatus === 'failed') && (
-                      <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 rounded-xl bg-surface/85 p-5 text-center backdrop-blur-[2px]">
+                      <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 rounded-lg bg-surface-elevated/92 p-5 text-center backdrop-blur-[2px]">
                         <AlertCircle
-                          className="h-7 w-7 text-status-warn-text"
-                          strokeWidth={1.75}
+                          className="h-6 w-6 text-status-warn-text"
+                          strokeWidth={1.65}
                         />
                         <p className="text-[12.5px] font-medium text-ink-primary">
                           {statusMessage}
@@ -529,7 +554,7 @@ export function Drive115AuthModal({
                           variant="primary"
                           size="sm"
                           loading={starting}
-                          icon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />}
+                          icon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />}
                           onClick={() => void startAuthSession()}
                         >
                           刷新二维码
@@ -545,12 +570,12 @@ export function Drive115AuthModal({
                 <div role="status" aria-live="polite">
                   {effectiveStatus === 'waiting' && (
                     <Badge variant="neutral" dot>
-                      等待手机 115 App 扫码
+                      等待 115 App 扫码
                     </Badge>
                   )}
                   {effectiveStatus === 'scanned' && (
                     <Badge variant="info" dot>
-                      已扫码 · 待手机确认
+                      已扫码 · 等待确认
                     </Badge>
                   )}
                   {effectiveStatus === 'authorized' && (
@@ -583,7 +608,7 @@ export function Drive115AuthModal({
                       remainingSeconds <= 30 ? 'text-status-warn-text' : 'text-ink-muted',
                     )}
                   >
-                    有效期剩余 {formatCountdown(remainingSeconds)}
+                    剩余 {formatCountdown(remainingSeconds)}
                   </span>
                 )}
               </div>
@@ -592,22 +617,16 @@ export function Drive115AuthModal({
             {startError && (
               <div
                 role="alert"
-                className="flex items-start gap-2 rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-2 text-[12px] text-status-danger-text"
+                className="flex items-start gap-2 text-[12px] leading-[18px] text-status-danger-text"
               >
-                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={2} />
-                <span className="min-w-0 break-words leading-snug">{startError}</span>
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                <span className="min-w-0 break-words">{startError}</span>
               </div>
             )}
 
-            <div className="flex items-start gap-2.5 rounded-lg border border-border-default bg-surface-subtle px-3.5 py-2.5 text-[12px] leading-relaxed text-ink-secondary">
-              <Smartphone
-                className="mt-0.5 h-4 w-4 shrink-0 text-status-info-text"
-                strokeWidth={1.75}
-              />
-              <p className="text-ink-muted">
-                请打开手机 115 App「扫一扫」确认授权；单 AppID 最多保留 2 台设备登录，授权凭证将加密存储于服务端。
-              </p>
-            </div>
+            <p className="text-center text-[12px] leading-[18px] text-ink-muted">
+              打开手机 115 App 扫一扫完成授权确认。
+            </p>
           </div>
         )}
       </div>

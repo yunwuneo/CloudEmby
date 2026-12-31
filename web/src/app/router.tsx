@@ -1,6 +1,7 @@
 import { Navigate, createBrowserRouter, useLocation } from 'react-router-dom';
 import { useAuth } from './providers';
 import { AppShell } from '../components/layout/AppShell';
+import { BrandMark } from '../components/layout/BrandMark';
 import { LoginPage } from '../features/auth/LoginPage';
 import { DashboardPage } from '../features/dashboard/DashboardPage';
 import { DrivesPage } from '../features/drives/DrivesPage';
@@ -16,11 +17,13 @@ function RequireAdmin() {
 
   if (isChecking) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-canvas p-6">
-        <div className="w-full max-w-sm space-y-3 rounded-xl border border-border-default bg-surface p-6">
-          <Skeleton className="h-5 w-36" />
-          <Skeleton className="h-4 w-56" />
-          <Skeleton className="h-9 w-full" />
+      <div className="flex h-screen w-screen items-center justify-center overflow-hidden bg-canvas">
+        <div className="flex flex-col items-center gap-4">
+          <BrandMark className="h-8 w-8 animate-pulse" />
+          <div className="flex flex-col items-center gap-2">
+            <Skeleton className="h-2.5 w-28" />
+            <Skeleton className="h-2 w-16" />
+          </div>
         </div>
       </div>
     );

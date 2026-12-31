@@ -21,17 +21,20 @@ export function EmptyState({
   return (
     <div
       className={cn(
-        'flex flex-col items-center justify-center rounded-xl border border-dashed border-border-default bg-surface-subtle/40 text-center',
-        compact ? 'px-5 py-7' : 'px-6 py-12',
+        'flex flex-col items-center justify-center text-center',
+        compact ? 'px-5 py-8' : 'px-6 py-16',
         className,
       )}
     >
-      <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-xl border border-border-subtle bg-surface text-ink-muted">
+      <div
+        className="mb-3 flex h-6 w-6 items-center justify-center text-ink-disabled [&>svg]:h-6 [&>svg]:w-6"
+        aria-hidden="true"
+      >
         {icon}
       </div>
       <p className="text-[13.5px] font-medium text-ink-primary">{title}</p>
       {description && (
-        <p className="mt-1 max-w-md text-[12.5px] text-ink-secondary leading-relaxed">
+        <p className="mt-1 max-w-sm text-[12.5px] leading-[18px] text-ink-muted">
           {description}
         </p>
       )}

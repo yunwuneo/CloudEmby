@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Clapperboard, Tv } from 'lucide-react';
+import { Film, Tv } from 'lucide-react';
 import type { MediaItemType } from '../../types/admin';
 import { cn } from '../../lib/cn';
 
@@ -7,9 +7,23 @@ interface MediaPosterProps {
   src: string | null;
   title: string;
   itemType: MediaItemType;
-  size?: 'sm' | 'lg';
+  size?: 'xs' | 'sm' | 'lg' | 'fill';
   className?: string;
 }
+
+const dimClasses = {
+  xs: 'h-[42px] w-[28px] rounded-[4px]',
+  sm: 'h-[52px] w-[36px] rounded-md',
+  lg: 'h-[108px] w-[72px] rounded-lg',
+  fill: 'aspect-[2/3] w-full rounded-lg',
+};
+
+const iconClasses = {
+  xs: 'h-3.5 w-3.5',
+  sm: 'h-4 w-4',
+  lg: 'h-5 w-5',
+  fill: 'h-6 w-6',
+};
 
 export function MediaPoster({
   src,
@@ -24,25 +38,19 @@ export function MediaPoster({
     setFailed(false);
   }, [src]);
 
-  const dim = size === 'lg' ? 'h-[108px] w-[72px] rounded-lg' : 'h-[52px] w-[36px] rounded-md';
-  const Icon = itemType === 'Series' ? Tv : Clapperboard;
+  const Icon = itemType === 'Series' ? Tv : Film;
 
   if (!src || failed) {
     return (
       <div
         aria-hidden="true"
         className={cn(
-          'flex shrink-0 flex-col items-center justify-center border border-border-default bg-surface-subtle text-ink-muted',
-          dim,
+          'flex shrink-0 items-center justify-center border border-border-subtle bg-surface-subtle text-ink-disabled',
+          dimClasses[size],
           className,
         )}
       >
-        <Icon className={size === 'lg' ? 'h-5 w-5' : 'h-4 w-4'} strokeWidth={1.6} />
-        {size === 'lg' && (
-          <span className="mt-1 px-1 text-center text-[10px] font-medium text-ink-disabled truncate max-w-full">
-            {title.slice(0, 4)}
-          </span>
-        )}
+        <Icon className={iconClasses[size]} strokeWidth={1.65} />
       </div>
     );
   }
@@ -55,7 +63,7 @@ export function MediaPoster({
       onError={() => setFailed(true)}
       className={cn(
         'shrink-0 border border-border-subtle bg-surface-subtle object-cover',
-        dim,
+        dimClasses[size],
         className,
       )}
     />

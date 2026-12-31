@@ -24,7 +24,12 @@ import { Modal } from '../../components/ui/Modal';
 import { Button } from '../../components/ui/Button';
 import { SegmentedControl } from '../../components/ui/SegmentedControl';
 import { Select } from '../../components/ui/Select';
-import { SCAN_INTERVAL_OPTIONS, SCAN_MODE_OPTIONS } from './scanStrategy';
+import {
+  SCAN_INTERVAL_OPTIONS,
+  SCAN_MODE_DESCRIPTIONS,
+  SCAN_MODE_OPTIONS,
+  formatDriveProviderLabel,
+} from './scanStrategy';
 
 interface DirStackItem {
   label: string;
@@ -61,7 +66,9 @@ export function RemoteDirectoryPickerModal({
 }: RemoteDirectoryPickerModalProps) {
   const enabledDrives = useMemo(() => drives.filter((d) => d.is_enabled), [drives]);
   const [selectedDriveId, setSelectedDriveId] = useState('');
-  const [dirStack, setDirStack] = useState<DirStackItem[]>([{ label: '根目录', path: '/', externalId: '/' }]);
+  const [dirStack, setDirStack] = useState<DirStackItem[]>([
+    { label: '根目录', path: '/', externalId: '/' },
+  ]);
   const [scanMode, setScanMode] = useState<ScanMode>('incremental');
   const [scanInterval, setScanInterval] = useState<ScanIntervalMinutes>(0);
   const [filterText, setFilterText] = useState('');
@@ -188,7 +195,8 @@ export function RemoteDirectoryPickerModal({
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement;
-    const isInput = target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA';
+    const isInput =
+      target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA';
 
     if (event.key === 'ArrowDown' && navItems.length > 0) {
       event.preventDefault();
@@ -247,35 +255,34 @@ export function RemoteDirectoryPickerModal({
       open={open}
       onClose={mounting ? () => undefined : onClose}
       size="lg"
-      title={`挂载远端目录至「${libraryName}」`}
-      description="浏览网盘目录并钻取至目标文件夹后确认挂载（文件仅作只读预览）。"
+      title={`添加目录至「${libraryName}」`}
       footer={
         <div className="flex w-full flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="min-w-0 flex-1 text-[12px] text-ink-secondary">
-            <span>当前将挂载：</span>
+          <div className="min-w-0 flex-1 truncate text-[12px] text-ink-muted">
             <span
-              title={displayedPath}
-              className="font-mono text-ink-primary break-all"
+              title={is115 ? `${displayedPath} (CID: ${displayedCid})` : displayedPath}
+              className="font-mono text-ink-primary"
             >
               {displayedPath}
             </span>
             {is115 && (
-              <span className="ml-1.5 font-mono text-[11px] text-ink-muted">
-                (CID: {displayedCid})
+              <span className="ml-1.5 font-mono text-[11px] text-ink-muted tabular-nums">
+                CID {displayedCid}
               </span>
             )}
           </div>
           <div className="flex shrink-0 items-center justify-end gap-2">
-            <Button variant="secondary" onClick={onClose} disabled={mounting}>
+            <Button variant="ghost" size="sm" onClick={onClose} disabled={mounting}>
               取消
             </Button>
             <Button
               variant="primary"
+              size="sm"
               loading={mounting}
               disabled={!selectedDriveId || isError || isFetching}
               onClick={() => void handleConfirm()}
             >
-              确认挂载
+              添加此目录
             </Button>
           </div>
         </div>
@@ -283,9 +290,10 @@ export function RemoteDirectoryPickerModal({
     >
       <div className="space-y-3" onKeyDown={handleKeyDown}>
         {/* Drive selector + filter */}
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-12">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
           <div className="sm:col-span-7">
             <Select
+              size="sm"
               aria-label="选择网盘"
               value={selectedDriveId}
               disabled={enabledDrives.length === 0}
@@ -300,15 +308,7 @@ export function RemoteDirectoryPickerModal({
                 enabledDrives.length > 0
                   ? enabledDrives.map((d) => ({
                       value: d.id,
-                      label: `${d.name} (${
-                        d.provider_type === 'openlist'
-                          ? 'OpenList'
-                          : d.provider_type === 'mock'
-                            ? 'Mock'
-                            : d.provider_type === 'baidu_netdisk'
-                              ? '百度网盘'
-                              : '115 开放平台'
-                      })`,
+                      label: `${d.name} · ${formatDriveProviderLabel(d.provider_type)}`,
                     }))
                   : [{ value: '', label: '暂无已启用的网盘' }]
               }
@@ -317,22 +317,26 @@ export function RemoteDirectoryPickerModal({
           <div className="relative sm:col-span-5">
             <Search
               className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ink-muted"
-              strokeWidth={1.75}
+              strokeWidth={1.65}
+              aria-hidden="true"
             />
             <input
               type="text"
               value={filterText}
               onChange={(e) => setFilterText(e.target.value)}
-              placeholder="筛选当前目录..."
+              placeholder="筛选当前目录…"
               aria-label="筛选当前目录"
-              className="h-[36px] w-full rounded-md border border-border-default bg-surface-subtle pl-8 pr-3 text-[12.5px] text-ink-primary placeholder:text-ink-muted focus:border-accent-border"
+              className="h-[30px] w-full rounded-md border border-border-default bg-surface-subtle pl-8 pr-2.5 text-[12.5px] text-ink-primary placeholder:text-ink-muted transition-colors hover:border-border-strong focus:border-border-strong focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-0"
             />
           </div>
         </div>
 
         {/* Breadcrumb bar */}
-        <div className="flex items-center justify-between gap-2 rounded-lg border border-border-default bg-surface-subtle px-3 py-1.5">
-          <nav aria-label="目录面包屑" className="flex min-w-0 flex-wrap items-center gap-0.5 text-[12.5px]">
+        <div className="flex items-center justify-between gap-2 border-b border-border-subtle pb-2">
+          <nav
+            aria-label="目录路径"
+            className="flex min-w-0 flex-wrap items-center gap-0.5 text-[12px]"
+          >
             {dirStack.map((crumb, idx) => {
               const isLast = idx === dirStack.length - 1;
               return (
@@ -341,7 +345,10 @@ export function RemoteDirectoryPickerModal({
                   className="inline-flex min-w-0 items-center gap-0.5"
                 >
                   {idx > 0 && (
-                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-ink-disabled" strokeWidth={1.75} />
+                    <ChevronRight
+                      className="h-3.5 w-3.5 shrink-0 text-ink-disabled"
+                      strokeWidth={1.65}
+                    />
                   )}
                   <button
                     type="button"
@@ -350,7 +357,7 @@ export function RemoteDirectoryPickerModal({
                     className={cn(
                       'max-w-[160px] truncate rounded px-1.5 py-0.5 font-mono text-[12px] transition-colors',
                       isLast
-                        ? 'font-medium text-ink-primary cursor-default'
+                        ? 'cursor-default font-medium text-ink-primary'
                         : 'text-ink-secondary hover:bg-surface-hover hover:text-ink-primary',
                     )}
                   >
@@ -363,49 +370,59 @@ export function RemoteDirectoryPickerModal({
 
           <div className="flex shrink-0 items-center gap-2">
             {is115 && (
-              <span className="rounded border border-border-default bg-surface px-1.5 py-0.5 font-mono text-[11px] text-ink-muted tabular-nums">
-                CID: {displayedCid}
+              <span className="font-mono text-[11px] text-ink-muted tabular-nums">
+                CID {displayedCid}
               </span>
             )}
-            <button
-              type="button"
+            <Button
+              variant="ghost"
+              size="icon-sm"
               onClick={() => void refetch()}
-              title="刷新当前目录"
-              aria-label="刷新当前目录"
+              title="刷新目录"
+              aria-label="刷新目录"
               disabled={isFetching || !selectedDriveId}
-              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded text-ink-muted hover:bg-surface-hover hover:text-ink-primary disabled:opacity-40"
             >
-              <RefreshCw className={cn('h-3.5 w-3.5', isFetching && 'animate-spin')} strokeWidth={1.75} />
-            </button>
+              <RefreshCw
+                className={cn('h-3.5 w-3.5', isFetching && 'animate-spin')}
+                strokeWidth={1.65}
+              />
+            </Button>
           </div>
         </div>
 
-        {/* Entry list */}
+        {/* Directory list */}
         <div
           ref={listRef}
           tabIndex={0}
           data-autofocus
           role="listbox"
           aria-activedescendant={activeOptionId}
-          aria-label="远程目录列表，支持方向键选择、回车进入、退格返回上级"
-          className="h-[268px] overflow-y-auto rounded-lg border border-border-default bg-surface focus-visible:outline-2 focus-visible:outline-accent"
+          aria-label="目录列表，支持方向键选择、回车进入、退格返回上级"
+          className="h-[268px] overflow-y-auto rounded-lg border border-border-default bg-canvas focus-visible:outline-2 focus-visible:outline-accent"
         >
           {enabledDrives.length === 0 ? (
-            <div className="flex h-full items-center justify-center px-6 text-center text-[13px] text-ink-muted">
-              当前没有已启用的网盘，请先在「网盘管理」添加并启用网盘。
+            <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-[12.5px] text-ink-muted">
+              <p>暂无已启用的网盘。</p>
+              <Link
+                to="/drives"
+                onClick={onClose}
+                className="text-accent-text hover:underline"
+              >
+                前往网盘添加 →
+              </Link>
             </div>
           ) : isFetching ? (
-            <div className="space-y-1 p-3">
+            <div className="space-y-1 p-2.5">
               {Array.from({ length: 6 }).map((_, i) => (
                 <div key={i} className="h-9 animate-pulse rounded-md bg-surface-hover" />
               ))}
             </div>
           ) : isError ? (
             <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center">
-              <AlertCircle className="h-6 w-6 text-status-danger-text" strokeWidth={1.75} />
+              <AlertCircle className="h-5 w-5 text-status-danger-text" strokeWidth={1.65} />
               <p className="text-[13px] font-medium text-ink-primary">目录读取失败</p>
-              <p className="max-w-sm text-[12px] text-ink-secondary">
-                {getErrorMessage(error, '无法列举远端目录，可能触发了上游限流或超时')}
+              <p className="max-w-sm text-[12px] text-ink-muted">
+                {getErrorMessage(error, '暂时无法读取远端目录，请稍后重试')}
               </p>
               <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
                 <Button variant="secondary" size="sm" onClick={() => void refetch()}>
@@ -415,16 +432,16 @@ export function RemoteDirectoryPickerModal({
                   <Link
                     to="/drives"
                     onClick={onClose}
-                    className="inline-flex h-[32px] items-center rounded-md border border-accent-border bg-accent-soft px-3 text-[12px] font-medium text-accent-text transition-colors hover:bg-accent-soft/80"
+                    className="inline-flex h-[30px] items-center rounded-md border border-border-default px-2.5 text-[12.5px] font-medium text-ink-primary transition-colors hover:bg-surface-hover"
                   >
-                    前往网盘管理重新扫码 →
+                    前往网盘重新授权 →
                   </Link>
                 )}
               </div>
             </div>
           ) : navItems.length === 0 && files.length === 0 ? (
-            <div className="flex h-full items-center justify-center px-6 text-center text-[13px] text-ink-muted">
-              {filterText ? '未匹配到相关目录或文件' : '该目录为空，仍可直接挂载此路径'}
+            <div className="flex h-full items-center justify-center px-6 text-center text-[12.5px] text-ink-muted">
+              {filterText ? '未匹配到相关目录或文件' : '该目录为空，仍可直接添加此路径'}
             </div>
           ) : (
             <div role="none" className="divide-y divide-border-subtle">
@@ -441,13 +458,18 @@ export function RemoteDirectoryPickerModal({
                       onClick={() => setHighlightedIndex(idx)}
                       onDoubleClick={goParent}
                       className={cn(
-                        'flex w-full cursor-pointer items-center gap-2.5 px-3.5 py-2.5 text-left text-[13px] transition-colors',
-                        active ? 'bg-accent-soft text-ink-primary' : 'text-ink-secondary hover:bg-surface-hover',
+                        'flex w-full cursor-pointer items-center gap-2.5 px-3 py-2 text-left text-[12.5px] transition-colors',
+                        active
+                          ? 'bg-surface-active text-ink-primary'
+                          : 'text-ink-secondary hover:bg-surface-hover',
                       )}
                     >
-                      <CornerLeftUp className="h-4 w-4 shrink-0 text-ink-muted" strokeWidth={1.75} />
+                      <CornerLeftUp
+                        className="h-4 w-4 shrink-0 text-ink-muted"
+                        strokeWidth={1.65}
+                      />
                       <span className="font-mono text-[12px]">..</span>
-                      <span className="text-[12px] text-ink-muted">返回上级目录</span>
+                      <span className="text-[12px] text-ink-muted">上级目录</span>
                     </div>
                   );
                 }
@@ -462,17 +484,17 @@ export function RemoteDirectoryPickerModal({
                     onClick={() => setHighlightedIndex(idx)}
                     onDoubleClick={() => enterDir(entry)}
                     className={cn(
-                      'group flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 transition-colors',
-                      active ? 'bg-accent-soft' : 'hover:bg-surface-hover',
+                      'group flex cursor-pointer items-center justify-between gap-3 px-3 py-2 transition-colors',
+                      active ? 'bg-surface-active' : 'hover:bg-surface-hover',
                     )}
                   >
                     <div className="flex min-w-0 items-center gap-2.5">
                       <Folder
                         className={cn(
                           'h-4 w-4 shrink-0',
-                          active ? 'text-accent-text' : 'text-ink-secondary',
+                          active ? 'text-accent-text' : 'text-ink-muted',
                         )}
-                        strokeWidth={1.75}
+                        strokeWidth={1.65}
                       />
                       <span className="truncate text-[13px] font-medium text-ink-primary">
                         {entry.name}
@@ -492,9 +514,9 @@ export function RemoteDirectoryPickerModal({
                           e.stopPropagation();
                           enterDir(entry);
                         }}
-                        className="rounded px-2 py-0.5 text-[11.5px] font-medium text-accent-text opacity-80 hover:bg-accent-soft hover:opacity-100"
+                        className="rounded px-1.5 py-0.5 text-[12px] text-ink-muted transition-colors hover:bg-surface-hover hover:text-ink-primary"
                       >
-                        进入 →
+                        进入
                       </button>
                     </div>
                   </div>
@@ -502,22 +524,24 @@ export function RemoteDirectoryPickerModal({
               })}
 
               {files.length > 0 && (
-                <div role="group" aria-label="只读文件预览" className="divide-y divide-border-subtle">
+                <div role="group" aria-label="文件预览" className="divide-y divide-border-subtle">
                   {files.map((file) => (
                     <div
                       key={file.external_id || file.path}
-                      className="flex items-center justify-between gap-3 px-3.5 py-2 opacity-60 select-none"
+                      className="flex items-center justify-between gap-3 px-3 py-1.5 opacity-60 select-none"
                     >
                       <div className="flex min-w-0 items-center gap-2.5">
-                        <FileVideo className="h-4 w-4 shrink-0 text-ink-muted" strokeWidth={1.6} />
+                        <FileVideo
+                          className="h-3.5 w-3.5 shrink-0 text-ink-muted"
+                          strokeWidth={1.65}
+                        />
                         <span className="truncate font-mono text-[12px] text-ink-secondary">
                           {file.name}
                         </span>
                       </div>
-                      <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] text-ink-muted tabular-nums">
-                        <span>{formatBytes(file.size)}</span>
-                        <span className="hidden sm:inline">只读预览</span>
-                      </div>
+                      <span className="shrink-0 font-mono text-[11px] text-ink-muted tabular-nums">
+                        {formatBytes(file.size)}
+                      </span>
                     </div>
                   ))}
                 </div>
@@ -526,35 +550,34 @@ export function RemoteDirectoryPickerModal({
           )}
         </div>
 
-        {/* Embedded scan strategy config bar */}
-        <div className="grid grid-cols-1 gap-3 rounded-lg border border-border-subtle bg-surface-subtle/60 p-3 sm:grid-cols-2">
+        {/* Compact scan strategy row */}
+        <div className="grid grid-cols-1 gap-3 border-t border-border-subtle pt-3 sm:grid-cols-2">
           <div className="space-y-1.5">
-            <div className="text-[12.5px] font-medium text-ink-secondary">扫描模式</div>
-            <SegmentedControl<ScanMode>
-              size="sm"
-              ariaLabel="扫描模式"
-              value={scanMode}
-              onChange={setScanMode}
-              options={SCAN_MODE_OPTIONS}
-            />
-            <p className="text-[11.5px] leading-relaxed text-ink-muted">
-              {scanMode === 'incremental'
-                ? '对比目录修改时间，跳过未变动目录与文件'
-                : '强制遍历全部子目录并全量校对文件状态'}
-            </p>
+            <div className="text-[12px] font-medium text-ink-secondary">扫描模式</div>
+            <div className="flex items-center gap-2.5">
+              <SegmentedControl<ScanMode>
+                size="sm"
+                ariaLabel="扫描模式"
+                value={scanMode}
+                onChange={setScanMode}
+                options={SCAN_MODE_OPTIONS}
+              />
+              <span className="truncate text-[11.5px] text-ink-muted">
+                {SCAN_MODE_DESCRIPTIONS[scanMode]}
+              </span>
+            </div>
           </div>
-          <div>
-            <Select
-              label="定时自动扫描"
-              value={String(scanInterval)}
-              onChange={(e) => setScanInterval(Number(e.target.value) as ScanIntervalMinutes)}
-              options={SCAN_INTERVAL_OPTIONS}
-            />
-          </div>
+          <Select
+            size="sm"
+            label="定时自动扫描"
+            value={String(scanInterval)}
+            onChange={(e) => setScanInterval(Number(e.target.value) as ScanIntervalMinutes)}
+            options={SCAN_INTERVAL_OPTIONS}
+          />
         </div>
 
         <p className="text-[11.5px] text-ink-muted">
-          键盘提示：<span className="font-mono">↑/↓</span> 移动选中 · <span className="font-mono">Enter</span> 或双击进入子目录 · <span className="font-mono">Backspace</span> 返回上级 · <span className="font-mono">Esc</span> 关闭
+          快捷键：<span className="font-mono">↑/↓</span> 选择 · <span className="font-mono">Enter</span> 进入 · <span className="font-mono">Backspace</span> 上级 · <span className="font-mono">Esc</span> 关闭
         </p>
       </div>
     </Modal>

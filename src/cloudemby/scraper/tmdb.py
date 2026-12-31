@@ -203,6 +203,8 @@ class TmdbCandidate:
     overview: str | None = None
     vote_average: float | None = None
     poster_path: str | None = None
+    vote_count: int = 0
+    popularity: float = 0.0
 
 
 @dataclass(slots=True, frozen=True)
@@ -438,6 +440,20 @@ class TmdbClient:
             _, parsed_year = _parse_tmdb_date(entry.get("release_date"))
             raw_vote = entry.get("vote_average")
             vote = round(float(raw_vote), 2) if isinstance(raw_vote, (int, float)) else None
+            raw_vc = entry.get("vote_count")
+            vc = (
+                int(raw_vc)
+                if isinstance(raw_vc, int) and not isinstance(raw_vc, bool) and raw_vc > 0
+                else 0
+            )
+            raw_pop = entry.get("popularity")
+            pop = (
+                float(raw_pop)
+                if isinstance(raw_pop, (int, float))
+                and not isinstance(raw_pop, bool)
+                and raw_pop > 0
+                else 0.0
+            )
             candidates.append(
                 TmdbCandidate(
                     tmdb_id=tid,
@@ -448,6 +464,8 @@ class TmdbClient:
                     overview=str(entry.get("overview") or "").strip() or None,
                     vote_average=vote,
                     poster_path=validate_tmdb_image_path(entry.get("poster_path")),
+                    vote_count=vc,
+                    popularity=pop,
                 )
             )
         return candidates
@@ -483,6 +501,20 @@ class TmdbClient:
             _, parsed_year = _parse_tmdb_date(entry.get("first_air_date"))
             raw_vote = entry.get("vote_average")
             vote = round(float(raw_vote), 2) if isinstance(raw_vote, (int, float)) else None
+            raw_vc = entry.get("vote_count")
+            vc = (
+                int(raw_vc)
+                if isinstance(raw_vc, int) and not isinstance(raw_vc, bool) and raw_vc > 0
+                else 0
+            )
+            raw_pop = entry.get("popularity")
+            pop = (
+                float(raw_pop)
+                if isinstance(raw_pop, (int, float))
+                and not isinstance(raw_pop, bool)
+                and raw_pop > 0
+                else 0.0
+            )
             candidates.append(
                 TmdbCandidate(
                     tmdb_id=tid,
@@ -493,6 +525,8 @@ class TmdbClient:
                     overview=str(entry.get("overview") or "").strip() or None,
                     vote_average=vote,
                     poster_path=validate_tmdb_image_path(entry.get("poster_path")),
+                    vote_count=vc,
+                    popularity=pop,
                 )
             )
         return candidates
@@ -516,7 +550,11 @@ class TmdbClient:
         backdrop_path = validate_tmdb_image_path(data.get("backdrop_path"))
         title = str(data.get("title") or "").strip()
 
-        if fallback_en and language != "en-US" and (not overview or not poster_path):
+        if (
+            fallback_en
+            and language != "en-US"
+            and (not overview or not poster_path or not backdrop_path)
+        ):
             en_data = await self._get_json(
                 f"/movie/{tmdb_id}",
                 params={"language": "en-US"},
@@ -602,7 +640,11 @@ class TmdbClient:
         backdrop_path = validate_tmdb_image_path(data.get("backdrop_path"))
         title = str(data.get("name") or "").strip()
 
-        if fallback_en and language != "en-US" and (not overview or not poster_path):
+        if (
+            fallback_en
+            and language != "en-US"
+            and (not overview or not poster_path or not backdrop_path)
+        ):
             en_data = await self._get_json(
                 f"/tv/{tmdb_id}",
                 params={"language": "en-US"},

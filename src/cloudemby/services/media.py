@@ -363,6 +363,7 @@ class MediaQueryService:
                 MediaItem.item_type == "Episode",
                 MediaItem.is_available.is_(True),
                 MediaItem.series_id.is_not(None),
+                MediaItem.season_number > 0,
             )
             .options(selectinload(MediaItem.files).selectinload(MediaFile.subtitles))
             .order_by(

@@ -1,10 +1,15 @@
 import type { SelectOption } from '../../components/ui/Select';
-import type { ScanIntervalMinutes, ScanMode } from '../../types/admin';
+import type { DriveProviderType, ScanIntervalMinutes, ScanMode } from '../../types/admin';
 
 export const SCAN_MODE_OPTIONS: { value: ScanMode; label: string }[] = [
-  { value: 'incremental', label: '增量扫描' },
-  { value: 'full', label: '全量扫描' },
+  { value: 'incremental', label: '增量' },
+  { value: 'full', label: '全量' },
 ];
+
+export const SCAN_MODE_DESCRIPTIONS: Record<ScanMode, string> = {
+  incremental: '增量（仅检查变动目录）',
+  full: '全量（检查全部目录）',
+};
 
 export const SCAN_INTERVAL_OPTIONS: SelectOption[] = [
   { value: '0', label: '仅手动' },
@@ -26,4 +31,18 @@ const SHORT_INTERVAL_LABELS: Record<ScanIntervalMinutes, string> = {
 
 export function formatScanIntervalShort(minutes: ScanIntervalMinutes): string {
   return SHORT_INTERVAL_LABELS[minutes] ?? `每 ${minutes}m`;
+}
+
+export function formatDriveProviderLabel(type: DriveProviderType): string {
+  switch (type) {
+    case 'openlist':
+      return 'OpenList';
+    case '115_open':
+      return '115 网盘';
+    case 'baidu_netdisk':
+      return '百度网盘';
+    case 'mock':
+    default:
+      return '演示源';
+  }
 }

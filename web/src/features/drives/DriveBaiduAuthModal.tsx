@@ -6,6 +6,7 @@ import {
   ArrowRight,
   Check,
   CheckCircle2,
+  ChevronRight,
   ExternalLink,
   Info,
   RefreshCw,
@@ -48,17 +49,25 @@ interface FieldErrors {
 const STREAM_MODE_OPTIONS: { value: BaiduStreamMode; label: string; hint: string }[] = [
   {
     value: 'proxy',
-    label: '服务端代理流（推荐，解决 Rex/Infuse 播放 >20MB 403）',
-    hint: '由 CloudEmby 服务端透传 Range 拉流给客户端，避免大文件外链防盗链拦截。',
+    label: '服务端中转（推荐）',
+    hint: '由服务端转发视频流，播放大文件更稳定。',
   },
   {
     value: 'redirect',
-    label: '302 直链转发',
-    hint: '直接返回百度网盘 302 临时下载链接，节省服务端带宽但部分播放器可能受限。',
+    label: '网盘直连',
+    hint: '直接返回网盘临时地址，节省服务端带宽。',
   },
 ];
 
 const BAIDU_APP_KEY_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+function isHttpsUrl(raw: string): boolean {
+  try {
+    return new URL(raw).protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
 
 function formatCountdown(totalSeconds: number): string {
   const safe = Math.max(0, Math.floor(totalSeconds));
@@ -101,6 +110,10 @@ export function DriveBaiduAuthModal({
   const unfinishedSessionIdRef = useRef<string | null>(null);
   const handledSuccessRef = useRef(false);
   const closeTimerRef = useRef<number | null>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const mountedRef = useRef(true);
+  const startSeqRef = useRef(0);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -118,9 +131,10 @@ export function DriveBaiduAuthModal({
     }
   }, []);
 
-  // Reset state and wipe sensitive credentials when modal opens/closes
+  // Reset state and clear plaintext credentials when modal opens/closes
   useEffect(() => {
     if (!open) {
+      startSeqRef.current += 1;
       clearCloseTimer();
       void cancelUnfinishedSession();
       setTab('device_oauth');
@@ -164,7 +178,10 @@ export function DriveBaiduAuthModal({
 
   // Cleanup on unmount
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
+      startSeqRef.current += 1;
       clearCloseTimer();
       void cancelUnfinishedSession();
     };
@@ -259,8 +276,8 @@ export function DriveBaiduAuthModal({
     const driveName = pollData?.drive?.name || name.trim() || '百度网盘';
     toast.success(
       mode === 'reauth'
-        ? `「${driveName}」授权凭证已续期`
-        : `已绑定百度网盘「${driveName}」`,
+        ? `「${driveName}」已完成重新授权`
+        : `已连接百度网盘「${driveName}」`,
     );
 
     if (pollData?.drive) {
@@ -298,15 +315,15 @@ export function DriveBaiduAuthModal({
     const trimmedSecretKey = secretKey.trim();
     if (requiresAppKeys) {
       if (!trimmedAppKey) {
-        next.appKey = '请输入百度开放平台 AppKey';
+        next.appKey = '请输入 AppKey';
       } else if (!BAIDU_APP_KEY_RE.test(trimmedAppKey)) {
-        next.appKey = 'AppKey 仅允许字母、数字、下划线与短横线（1–128 位）';
+        next.appKey = 'AppKey 仅支持字母、数字、下划线或短横线';
       }
       if (!trimmedSecretKey) {
-        next.secretKey = '请输入百度开放平台 SecretKey';
+        next.secretKey = '请输入 SecretKey';
       }
     } else if (trimmedAppKey && !BAIDU_APP_KEY_RE.test(trimmedAppKey)) {
-      next.appKey = 'AppKey 仅允许字母、数字、下划线与短横线（1–128 位）';
+      next.appKey = 'AppKey 仅支持字母、数字、下划线或短横线';
     }
 
     setFieldErrors(next);
@@ -315,6 +332,7 @@ export function DriveBaiduAuthModal({
 
   const startAuthSession = async () => {
     if (starting || !validateDeviceStep1()) return;
+    const seq = ++startSeqRef.current;
     setStarting(true);
     setStartError(null);
     setSession(null);
@@ -322,6 +340,7 @@ export function DriveBaiduAuthModal({
 
     try {
       await cancelUnfinishedSession();
+      if (seq !== startSeqRef.current || !openRef.current || !mountedRef.current) return;
       const clampedQps = Math.min(5.0, Math.max(0.5, Number(rateLimitQps.toFixed(1))));
       const trimmedAppKey = appKey.trim();
       const trimmedSecretKey = secretKey.trim();
@@ -334,14 +353,21 @@ export function DriveBaiduAuthModal({
         rate_limit_qps: clampedQps,
         stream_mode: streamMode,
       });
+      if (seq !== startSeqRef.current || !openRef.current || !mountedRef.current) {
+        void api.drives.cancelBaiduAuth(res.session_id).catch(() => undefined);
+        return;
+      }
       unfinishedSessionIdRef.current = res.session_id;
       setSession(res);
       setNowTick(Date.now());
       setStep(2);
     } catch (err) {
-      setStartError(getErrorMessage(err, '生成百度授权二维码失败，请检查 AppKey / SecretKey 或网络状态'));
+      if (seq !== startSeqRef.current || !openRef.current || !mountedRef.current) return;
+      setStartError(getErrorMessage(err, '生成二维码失败，请检查应用凭据或网络状态'));
     } finally {
-      setStarting(false);
+      if (seq === startSeqRef.current && openRef.current && mountedRef.current) {
+        setStarting(false);
+      }
     }
   };
 
@@ -368,12 +394,12 @@ export function DriveBaiduAuthModal({
     },
     onSuccess: (created) => {
       invalidateRelated();
-      toast.success(`已绑定百度网盘「${created.name}」`);
+      toast.success(`已连接百度网盘「${created.name}」`);
       onAuthorized?.(created);
       onClose();
     },
     onError: (err) => {
-      setManualError(getErrorMessage(err, '添加百度网盘失败，请检查 Token 或应用凭据'));
+      setManualError(getErrorMessage(err, '连接百度网盘失败，请检查令牌或应用凭据'));
     },
   });
 
@@ -390,20 +416,20 @@ export function DriveBaiduAuthModal({
     const hasRefresh = Boolean(refreshToken.trim());
 
     if (!hasAccess && !hasRefresh) {
-      next.accessToken = '请填写 Access Token，或填写 Refresh Token + AppKey + SecretKey';
+      next.accessToken = '请填写 Access Token，或填写 Refresh Token 及应用凭据';
       next.refreshToken = '未填写 Access Token 时需提供 Refresh Token';
     }
 
     if (hasRefresh) {
       if (!appKey.trim()) {
-        next.appKey = '使用 Refresh Token 自动续期时需填写 AppKey';
+        next.appKey = '自动续期需填写 AppKey';
       }
       if (!secretKey.trim()) {
-        next.secretKey = '使用 Refresh Token 自动续期时需填写 SecretKey';
+        next.secretKey = '自动续期需填写 SecretKey';
       }
     }
     if (appKey.trim() && !BAIDU_APP_KEY_RE.test(appKey.trim())) {
-      next.appKey = 'AppKey 仅允许字母、数字、下划线与短横线（1–128 位）';
+      next.appKey = 'AppKey 仅支持字母、数字、下划线或短横线';
     }
 
     setFieldErrors(next);
@@ -419,6 +445,7 @@ export function DriveBaiduAuthModal({
 
   const handleTabChange = (nextTab: BaiduBindTab) => {
     if (starting || manualMutation.isPending) return;
+    startSeqRef.current += 1;
     if (step === 2) {
       void cancelUnfinishedSession();
       setSession(null);
@@ -432,6 +459,7 @@ export function DriveBaiduAuthModal({
 
   const handleBackToStep1 = () => {
     if (effectiveStatus === 'authorized' || starting) return;
+    startSeqRef.current += 1;
     void cancelUnfinishedSession();
     setSession(null);
     setStartError(null);
@@ -440,88 +468,73 @@ export function DriveBaiduAuthModal({
 
   const handleClose = () => {
     if (effectiveStatus === 'authorized' || manualMutation.isPending) return;
+    startSeqRef.current += 1;
     void cancelUnfinishedSession();
     onClose();
   };
 
-  const modalTitle =
-    mode === 'reauth'
-      ? step === 2
-        ? '百度网盘扫码续期'
-        : '重新扫码续期百度网盘'
-      : tab === 'manual_token'
-        ? '添加百度网盘（手动凭据）'
-        : step === 2
-          ? '百度网盘设备码扫码授权'
-          : '添加百度网盘（设备码 OAuth）';
+  const modalTitle = mode === 'reauth' ? '重新授权百度网盘' : '连接百度网盘';
 
   const statusMessage =
     !session && startError
       ? startError
       : pollError
-        ? getErrorMessage(pollError, '轮询授权状态失败，请刷新二维码重试')
+        ? getErrorMessage(pollError, '获取授权状态失败，请刷新重试')
         : effectiveStatus === 'expired'
-          ? '授权码已过期，请点击刷新重新生成'
+          ? '授权已过期，请重新生成'
           : effectiveStatus === 'canceled'
             ? '授权已取消'
-            : pollData?.message || '授权失败，请刷新二维码重试';
+            : pollData?.message || '授权失败，请重新生成';
 
   const renderStreamModeSelector = () => (
     <div className="space-y-2">
-      <div className="text-[12.5px] font-medium text-ink-secondary">播放流模式</div>
-      <div role="radiogroup" aria-label="播放流模式" className="grid grid-cols-1 gap-2">
-        {STREAM_MODE_OPTIONS.map((opt) => {
-          const selected = streamMode === opt.value;
-          return (
-            <button
-              key={opt.value}
-              type="button"
-              role="radio"
-              aria-checked={selected}
-              onClick={() => setStreamMode(opt.value)}
-              className={cn(
-                'flex items-start gap-2.5 rounded-lg border px-3 py-2.5 text-left transition-colors',
-                selected
-                  ? 'border-accent-border bg-accent-soft/60'
-                  : 'border-border-default bg-surface-subtle hover:border-border-strong',
-              )}
-            >
-              <span
-                className={cn(
-                  'mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border',
-                  selected
-                    ? 'border-accent bg-accent text-white'
-                    : 'border-border-strong bg-surface',
-                )}
-                aria-hidden="true"
-              >
-                {selected && <span className="h-1.5 w-1.5 rounded-full bg-white" />}
-              </span>
-              <span className="min-w-0">
-                <span className="block text-[12.5px] font-medium text-ink-primary leading-snug">
-                  {opt.label}
-                </span>
-                <span className="mt-0.5 block text-[11.5px] text-ink-muted leading-relaxed">
-                  {opt.hint}
-                </span>
-              </span>
-            </button>
-          );
-        })}
-      </div>
+      <div className="text-[12.5px] font-medium text-ink-secondary">播放方式</div>
+      <SegmentedControl<BaiduStreamMode>
+        ariaLabel="播放方式"
+        value={streamMode}
+        onChange={setStreamMode}
+        options={STREAM_MODE_OPTIONS.map((opt) => ({
+          value: opt.value,
+          label: opt.label,
+        }))}
+      />
+      <p className="text-[12px] leading-[18px] text-ink-muted">
+        {STREAM_MODE_OPTIONS.find((o) => o.value === streamMode)?.hint}
+      </p>
     </div>
   );
 
-  const renderSandboxNotice = () => (
-    <div className="flex items-start gap-2.5 rounded-lg border border-border-default bg-surface-subtle px-3.5 py-2.5 text-[12px] leading-relaxed text-ink-secondary">
-      <Info className="mt-0.5 h-4 w-4 shrink-0 text-status-info-text" strokeWidth={1.75} />
-      <div>
-        <div className="font-medium text-ink-primary">百度开放平台目录权限说明</div>
-        <p className="mt-0.5 text-ink-muted">
-          普通自建应用仅可访问 <span className="font-mono">/apps/&lt;应用名&gt;</span> 沙箱目录，全盘访问需百度开放平台审核通过。
-        </p>
+  const renderAdvancedRateLimit = () => (
+    <details className="group border-t border-border-subtle pt-3">
+      <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[12.5px] font-medium text-ink-secondary hover:text-ink-primary select-none [&::-webkit-details-marker]:hidden">
+        <ChevronRight
+          className="h-3.5 w-3.5 text-ink-muted transition-transform duration-150 group-open:rotate-90"
+          strokeWidth={1.65}
+        />
+        <span>高级选项</span>
+      </summary>
+      <div className="mt-3">
+        <Slider
+          label="请求频率限制"
+          value={rateLimitQps}
+          min={0.5}
+          max={5.0}
+          step={0.1}
+          unit="QPS"
+          hint="默认 2.0 QPS，兼顾同步效率与接口稳定。"
+          onChange={setRateLimitQps}
+        />
       </div>
-    </div>
+    </details>
+  );
+
+  const renderSandboxNotice = () => (
+    <p className="flex items-start gap-2 text-[12px] leading-[18px] text-ink-muted">
+      <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+      <span>
+        普通自建应用仅可访问 <span className="font-mono text-ink-secondary">/apps/&lt;应用名&gt;</span> 目录，全盘访问需在百度开放平台申请权限。
+      </span>
+    </p>
   );
 
   return (
@@ -542,6 +555,7 @@ export function DriveBaiduAuthModal({
           <div className="flex w-full items-center justify-end gap-2">
             <Button
               variant="ghost"
+              size="sm"
               onClick={handleClose}
               disabled={manualMutation.isPending}
             >
@@ -551,24 +565,26 @@ export function DriveBaiduAuthModal({
               type="submit"
               form="drive-baidu-manual-form"
               variant="primary"
+              size="sm"
               loading={manualMutation.isPending}
             >
-              保存并添加网盘
+              保存并连接
             </Button>
           </div>
         ) : step === 1 ? (
           <div className="flex w-full items-center justify-end gap-2">
-            <Button variant="ghost" onClick={handleClose} disabled={starting}>
+            <Button variant="ghost" size="sm" onClick={handleClose} disabled={starting}>
               取消
             </Button>
             <Button
               type="submit"
               form="drive-baidu-step1-form"
               variant="primary"
+              size="sm"
               loading={starting}
             >
-              <span>生成授权二维码</span>
-              <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span>生成二维码</span>
+              <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.65} />
             </Button>
           </div>
         ) : (
@@ -576,17 +592,17 @@ export function DriveBaiduAuthModal({
             <Button
               variant="ghost"
               size="sm"
-              icon={<ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.75} />}
+              icon={<ArrowLeft className="h-3.5 w-3.5" strokeWidth={1.65} />}
               onClick={handleBackToStep1}
               disabled={effectiveStatus === 'authorized' || starting}
             >
-              修改配置
+              返回修改
             </Button>
             <div className="flex items-center gap-2">
               <Button
                 variant="secondary"
                 size="sm"
-                icon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />}
+                icon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />}
                 loading={starting}
                 disabled={effectiveStatus === 'authorized'}
                 onClick={() => void startAuthSession()}
@@ -608,53 +624,51 @@ export function DriveBaiduAuthModal({
     >
       <div className="space-y-4">
         {mode === 'create' && step === 1 && (
-          <div className="flex justify-center">
-            <SegmentedControl<BaiduBindTab>
-              ariaLabel="百度网盘绑定方式"
-              value={tab}
-              onChange={handleTabChange}
-              className="w-full justify-center"
-              options={[
-                { value: 'device_oauth', label: '设备码扫码授权' },
-                { value: 'manual_token', label: '手动填写 Token' },
-              ]}
-            />
-          </div>
+          <SegmentedControl<BaiduBindTab>
+            ariaLabel="接入方式"
+            value={tab}
+            onChange={handleTabChange}
+            className="w-full justify-center [&>button]:flex-1"
+            options={[
+              { value: 'device_oauth', label: '扫码授权' },
+              { value: 'manual_token', label: '手动令牌' },
+            ]}
+          />
         )}
 
         {tab === 'device_oauth' ? (
           <>
             {/* Compact step indicator */}
-            <div className="flex items-center gap-2.5 text-[12.5px]">
+            <div className="flex items-center gap-2.5 text-[12px]">
               <div className="flex items-center gap-1.5">
                 <span
                   className={cn(
-                    'inline-flex h-5 w-5 items-center justify-center rounded-full border font-mono text-[11px] font-semibold',
+                    'inline-flex h-5 w-5 items-center justify-center rounded-full font-mono text-[11px] font-medium tabular-nums',
                     step === 2
-                      ? 'border-status-ok-border bg-status-ok-bg text-status-ok-text'
-                      : 'border-accent-border bg-accent-soft text-accent-text',
+                      ? 'bg-status-ok-bg text-status-ok-text'
+                      : 'bg-accent-soft text-accent-text',
                   )}
                 >
-                  {step === 2 ? <Check className="h-3 w-3" strokeWidth={2.5} /> : '1'}
+                  {step === 2 ? <Check className="h-3 w-3" strokeWidth={1.65} /> : '1'}
                 </span>
-                <span className={step === 1 ? 'font-medium text-ink-primary' : 'text-ink-secondary'}>
-                  应用参数
+                <span className={step === 1 ? 'font-medium text-ink-primary' : 'text-ink-muted'}>
+                  基本配置
                 </span>
               </div>
-              <div className="h-px flex-1 bg-border-default" aria-hidden="true" />
+              <div className="h-px flex-1 bg-border-subtle" aria-hidden="true" />
               <div className="flex items-center gap-1.5">
                 <span
                   className={cn(
-                    'inline-flex h-5 w-5 items-center justify-center rounded-full border font-mono text-[11px] font-semibold',
+                    'inline-flex h-5 w-5 items-center justify-center rounded-full font-mono text-[11px] font-medium tabular-nums',
                     step === 2
-                      ? 'border-accent-border bg-accent-soft text-accent-text'
-                      : 'border-border-default bg-surface-subtle text-ink-muted',
+                      ? 'bg-accent-soft text-accent-text'
+                      : 'bg-surface-subtle text-ink-muted',
                   )}
                 >
                   2
                 </span>
                 <span className={step === 2 ? 'font-medium text-ink-primary' : 'text-ink-muted'}>
-                  扫码确认授权
+                  扫码确认
                 </span>
               </div>
             </div>
@@ -667,15 +681,15 @@ export function DriveBaiduAuthModal({
                 className="space-y-4"
               >
                 <Input
-                  label="网盘名称"
+                  label="名称"
                   required
                   data-autofocus={mode === 'create' ? true : undefined}
                   value={name}
                   readOnly={mode === 'reauth'}
                   disabled={mode === 'reauth'}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="例如：我的百度网盘"
-                  hint={mode === 'reauth' ? '续期模式保持原网盘名称不变。' : undefined}
+                  placeholder="例如：百度归档盘"
+                  hint={mode === 'reauth' ? '重新授权将沿用当前名称。' : undefined}
                   error={fieldErrors.name}
                 />
 
@@ -689,8 +703,8 @@ export function DriveBaiduAuthModal({
                     onChange={(e) => setAppKey(e.target.value)}
                     placeholder={
                       requiresAppKeys
-                        ? '输入百度应用 AppKey'
-                        : `已保存（${drive?.app_id_mask}），留空复用`
+                        ? '输入应用 AppKey'
+                        : `已存 ${drive?.app_id_mask}，留空复用`
                     }
                     error={fieldErrors.appKey}
                   />
@@ -703,7 +717,7 @@ export function DriveBaiduAuthModal({
                     value={secretKey}
                     onChange={(e) => setSecretKey(e.target.value)}
                     placeholder={
-                      requiresAppKeys ? '输入百度应用 SecretKey' : '留空复用已存 SecretKey'
+                      requiresAppKeys ? '输入应用 SecretKey' : '留空复用已存 SecretKey'
                     }
                     error={fieldErrors.secretKey}
                   />
@@ -711,79 +725,63 @@ export function DriveBaiduAuthModal({
 
                 {renderStreamModeSelector()}
 
-                <Slider
-                  label="扫描限流阈值"
-                  value={rateLimitQps}
-                  min={0.5}
-                  max={5.0}
-                  step={0.1}
-                  unit="QPS"
-                  extraMeta="建议 1.0–2.5 QPS"
-                  hint="范围 0.5–5.0 QPS，默认 2.0 QPS 可兼顾扫描速度与接口限流保护。"
-                  onChange={setRateLimitQps}
-                />
+                {renderAdvancedRateLimit()}
 
                 {renderSandboxNotice()}
 
                 {startError && (
                   <div
                     role="alert"
-                    className="flex items-start gap-2 rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-2 text-[12px] text-status-danger-text"
+                    className="flex items-start gap-2 text-[12px] leading-[18px] text-status-danger-text"
                   >
-                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={2} />
-                    <span className="min-w-0 break-words leading-snug">{startError}</span>
+                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                    <span className="min-w-0 break-words">{startError}</span>
                   </div>
                 )}
               </form>
             ) : (
               <div className="space-y-4 py-1">
-                {/* QR code area with optical white quiet zone */}
+                {/* QR code area with pure white quiet zone in both light and dark modes */}
                 <div className="flex flex-col items-center justify-center">
-                  <div className="relative inline-flex items-center justify-center rounded-xl bg-white p-4 shadow-sm ring-1 ring-border-default">
+                  <div className="relative inline-flex items-center justify-center rounded-lg border border-border-default bg-white p-4">
                     {effectiveStatus === 'authorized' ? (
-                      <div className="flex h-[212px] w-[212px] flex-col items-center justify-center gap-2.5 rounded-lg bg-surface-elevated p-4 text-center">
+                      <div className="flex h-[212px] w-[212px] flex-col items-center justify-center gap-2.5 rounded-md bg-surface-elevated p-4 text-center">
                         <CheckCircle2
-                          className="h-10 w-10 text-status-ok-text"
-                          strokeWidth={1.75}
+                          className="h-9 w-9 text-status-ok-text"
+                          strokeWidth={1.65}
                         />
-                        <p className="text-[13.5px] font-semibold text-ink-primary">
-                          授权成功
-                        </p>
-                        <p className="text-[12px] text-ink-muted">
-                          凭证已加密保存，正在返回列表…
-                        </p>
+                        <p className="text-[13.5px] font-semibold text-ink-primary">授权成功</p>
+                        <p className="text-[12px] text-ink-muted">凭据已保存，正在返回…</p>
                       </div>
                     ) : !session && starting ? (
-                      <div className="flex h-[212px] w-[212px] flex-col items-center justify-center gap-2.5 rounded-lg bg-surface-elevated p-4 text-center">
+                      <div className="flex h-[212px] w-[212px] flex-col items-center justify-center gap-2.5 rounded-md bg-surface-elevated p-4 text-center">
                         <RefreshCw
-                          className="h-7 w-7 animate-spin text-accent-text"
-                          strokeWidth={1.75}
+                          className="h-6 w-6 animate-spin text-ink-muted"
+                          strokeWidth={1.65}
                         />
-                        <p className="text-[12.5px] font-medium text-ink-secondary">
-                          正在生成授权二维码…
-                        </p>
+                        <p className="text-[12.5px] text-ink-secondary">正在生成二维码…</p>
                       </div>
                     ) : (
                       <>
-                        {session?.qr_image_data_url ? (
+                        {session?.qr_image_data_url?.startsWith('data:image/') ? (
                           <img
                             src={session.qr_image_data_url}
                             width={212}
                             height={212}
-                            alt="百度网盘设备码授权二维码"
+                            alt="百度网盘授权二维码"
                             className="h-[212px] w-[212px] select-none transition-opacity [image-rendering:pixelated]"
                           />
                         ) : (
-                          <div className="h-[212px] w-[212px] rounded-lg bg-surface-subtle" />
+                          <div className="h-[212px] w-[212px] rounded-md bg-surface-subtle" />
                         )}
 
                         {(effectiveStatus === 'expired' ||
                           effectiveStatus === 'canceled' ||
                           effectiveStatus === 'failed') && (
-                          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 rounded-xl bg-surface/85 p-5 text-center backdrop-blur-[2px]">
+                          <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 rounded-lg bg-surface-elevated/92 p-5 text-center backdrop-blur-[2px]">
                             <AlertCircle
-                              className="h-7 w-7 text-status-warn-text"
-                              strokeWidth={1.75}
+                              className="h-6 w-6 text-status-warn-text"
+                              strokeWidth={1.65}
                             />
                             <p className="text-[12.5px] font-medium text-ink-primary">
                               {statusMessage}
@@ -792,7 +790,7 @@ export function DriveBaiduAuthModal({
                               variant="primary"
                               size="sm"
                               loading={starting}
-                              icon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />}
+                              icon={<RefreshCw className="h-3.5 w-3.5" strokeWidth={1.65} />}
                               onClick={() => void startAuthSession()}
                             >
                               重新生成
@@ -808,7 +806,7 @@ export function DriveBaiduAuthModal({
                     <div role="status" aria-live="polite">
                       {effectiveStatus === 'waiting' && (
                         <Badge variant="neutral" dot>
-                          等待扫码或输入设备码确认
+                          等待扫码或输入授权码
                         </Badge>
                       )}
                       {effectiveStatus === 'authorized' && (
@@ -818,7 +816,7 @@ export function DriveBaiduAuthModal({
                       )}
                       {effectiveStatus === 'expired' && (
                         <Badge variant="warn" dot>
-                          授权码已过期
+                          授权已过期
                         </Badge>
                       )}
                       {effectiveStatus === 'canceled' && (
@@ -841,7 +839,7 @@ export function DriveBaiduAuthModal({
                           remainingSeconds <= 30 ? 'text-status-warn-text' : 'text-ink-muted',
                         )}
                       >
-                        有效期剩余 {formatCountdown(remainingSeconds)}
+                        剩余 {formatCountdown(remainingSeconds)}
                       </span>
                     )}
                   </div>
@@ -849,35 +847,36 @@ export function DriveBaiduAuthModal({
 
                 {/* User code & verification URL */}
                 {session && (
-                  <div className="space-y-2 rounded-lg border border-border-default bg-surface-subtle px-3.5 py-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[12px] text-ink-muted">设备授权码 (user_code)</span>
+                  <div className="divide-y divide-border-subtle border-y border-border-subtle text-[12.5px]">
+                    <div className="flex items-center justify-between gap-2 py-2.5">
+                      <span className="text-ink-muted">授权码</span>
                       <div className="flex items-center gap-2">
-                        <span className="rounded border border-border-default bg-surface px-2.5 py-0.5 font-mono text-[14px] font-semibold tracking-wider text-ink-primary">
+                        <span className="font-mono text-[14px] font-semibold tracking-wider text-ink-primary tabular-nums select-all">
                           {session.user_code}
                         </span>
                         <CopyButton
                           value={session.user_code}
                           size="xs"
-                          ariaLabel="复制设备授权码"
+                          variant="ghost"
+                          ariaLabel="复制授权码"
                         />
                       </div>
                     </div>
                     {session.verification_url && (
-                      <div className="flex items-center justify-between gap-2 border-t border-border-subtle pt-2 text-[12px]">
-                        <span className="shrink-0 text-ink-muted">验证页面</span>
-                        {/^https:\/\//i.test(session.verification_url) ? (
+                      <div className="flex items-center justify-between gap-3 py-2.5">
+                        <span className="shrink-0 text-ink-muted">验证地址</span>
+                        {isHttpsUrl(session.verification_url) ? (
                           <a
                             href={session.verification_url}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="inline-flex min-w-0 items-center gap-1 font-mono text-[11.5px] text-accent-text hover:underline"
+                            className="inline-flex min-w-0 items-center gap-1 font-mono text-[12px] text-accent-text hover:underline"
                           >
                             <span className="truncate">{session.verification_url}</span>
-                            <ExternalLink className="h-3 w-3 shrink-0" strokeWidth={1.75} />
+                            <ExternalLink className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
                           </a>
                         ) : (
-                          <span className="min-w-0 truncate font-mono text-[11.5px] text-ink-secondary">
+                          <span className="min-w-0 truncate font-mono text-[12px] text-ink-secondary">
                             {session.verification_url}
                           </span>
                         )}
@@ -889,10 +888,10 @@ export function DriveBaiduAuthModal({
                 {startError && (
                   <div
                     role="alert"
-                    className="flex items-start gap-2 rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-2 text-[12px] text-status-danger-text"
+                    className="flex items-start gap-2 text-[12px] leading-[18px] text-status-danger-text"
                   >
-                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={2} />
-                    <span className="min-w-0 break-words leading-snug">{startError}</span>
+                    <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                    <span className="min-w-0 break-words">{startError}</span>
                   </div>
                 )}
               </div>
@@ -906,38 +905,26 @@ export function DriveBaiduAuthModal({
             className="space-y-4"
           >
             <Input
-              label="网盘名称"
+              label="名称"
               required
               data-autofocus
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="例如：我的百度网盘"
+              placeholder="例如：百度归档盘"
               error={fieldErrors.name}
             />
 
             {renderStreamModeSelector()}
 
-            <Slider
-              label="扫描限流阈值"
-              value={rateLimitQps}
-              min={0.5}
-              max={5.0}
-              step={0.1}
-              unit="QPS"
-              extraMeta="建议 1.0–2.5 QPS"
-              hint="范围 0.5–5.0 QPS，默认 2.0 QPS 可兼顾扫描速度与接口限流保护。"
-              onChange={setRateLimitQps}
-            />
-
-            <div className="space-y-3 rounded-lg border border-border-subtle bg-surface-subtle/50 p-3.5">
+            <div className="space-y-3 border-t border-border-subtle pt-4">
               <Input
                 label="Access Token"
                 type="password"
                 mono
                 value={accessToken}
                 onChange={(e) => setAccessToken(e.target.value)}
-                placeholder="填写百度网盘 OAuth access_token"
-                hint="若仅填写 Access Token（不填 Refresh Token），令牌到期后需手动更新或扫码续期。"
+                placeholder="填写百度网盘 Access Token"
+                hint="未填写 Refresh Token 时，令牌过期后需手动更新。"
                 error={fieldErrors.accessToken}
               />
 
@@ -947,7 +934,7 @@ export function DriveBaiduAuthModal({
                 mono
                 value={refreshToken}
                 onChange={(e) => setRefreshToken(e.target.value)}
-                placeholder="填写 refresh_token（需同时填写 AppKey 与 SecretKey）"
+                placeholder="填写 Refresh Token（需配合 AppKey 与 SecretKey）"
                 error={fieldErrors.refreshToken}
               />
 
@@ -974,15 +961,17 @@ export function DriveBaiduAuthModal({
               </div>
             </div>
 
+            {renderAdvancedRateLimit()}
+
             {renderSandboxNotice()}
 
             {manualError && (
               <div
                 role="alert"
-                className="flex items-start gap-2 rounded-lg border border-status-danger-border bg-status-danger-bg px-3 py-2 text-[12px] text-status-danger-text"
+                className="flex items-start gap-2 text-[12px] leading-[18px] text-status-danger-text"
               >
-                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={2} />
-                <span className="min-w-0 break-words leading-snug">{manualError}</span>
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                <span className="min-w-0 break-words">{manualError}</span>
               </div>
             )}
           </form>

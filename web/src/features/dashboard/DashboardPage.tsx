@@ -1,19 +1,73 @@
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { ArrowRight, HardDrive } from 'lucide-react';
+import { HardDrive, Plus, RefreshCw } from 'lucide-react';
 import { apiRequest } from '../../lib/api-client';
-import { formatHostFromUrl } from '../../lib/format';
-import type { DashboardResponse } from '../../types/admin';
-import { Badge } from '../../components/ui/Badge';
-import { Card, CardHeader } from '../../components/ui/Card';
+import { cn } from '../../lib/cn';
+import type { DashboardDriveSummary, DashboardResponse, DriveProviderType } from '../../types/admin';
+import { ViewHeader } from '../../components/layout/ViewHeader';
+import { Button } from '../../components/ui/Button';
+import { EmptyState } from '../../components/ui/EmptyState';
+import { ListContainer, ListRow } from '../../components/ui/List';
 import { QueryErrorState } from '../../components/ui/QueryErrorState';
 import { KpiSkeletonGrid, Skeleton } from '../../components/ui/Skeleton';
-import { KpiGrid } from './KpiGrid';
-import { QuickConnectCard } from './QuickConnectCard';
-import { RecentScansTable } from './RecentScansTable';
+import { StatusDot, type StatusDotTone } from '../../components/ui/StatusDot';
+import { MetricStrip } from './MetricStrip';
+import { PlayerConnectBar } from './PlayerConnectBar';
+import { RecentSyncList } from './RecentSyncList';
+
+function getProviderLabel(type: DriveProviderType): string {
+  switch (type) {
+    case 'openlist':
+      return 'OpenList';
+    case '115_open':
+      return '115 网盘';
+    case 'baidu_netdisk':
+      return '百度网盘';
+    case 'mock':
+      return '演示源';
+  }
+}
+
+function getDriveRowStatus(drive: DashboardDriveSummary): {
+  tone: StatusDotTone;
+  subLabel: string;
+  subClass: string;
+} {
+  const isOAuthCloud =
+    drive.provider_type === '115_open' || drive.provider_type === 'baidu_netdisk';
+
+  if (!drive.is_enabled) {
+    return {
+      tone: 'muted',
+      subLabel: '已停用',
+      subClass: 'text-ink-muted',
+    };
+  }
+  if (isOAuthCloud && drive.auth_status === 'reauth_required') {
+    return {
+      tone: 'danger',
+      subLabel: '需重新授权',
+      subClass: 'text-status-danger-text',
+    };
+  }
+  if (isOAuthCloud && drive.auth_status === 'expiring_soon') {
+    return {
+      tone: 'warn',
+      subLabel: '即将过期',
+      subClass: 'text-status-warn-text',
+    };
+  }
+  return {
+    tone: 'ok',
+    subLabel: getProviderLabel(drive.provider_type),
+    subClass: 'text-ink-muted',
+  };
+}
 
 export function DashboardPage() {
-  const { data, isLoading, isError, error, refetch } = useQuery({
+  const navigate = useNavigate();
+
+  const { data, isLoading, isError, isFetching, error, refetch } = useQuery({
     queryKey: ['dashboard'],
     queryFn: () => apiRequest<DashboardResponse>('/api/admin/dashboard'),
     refetchInterval: (query) => {
@@ -23,157 +77,135 @@ export function DashboardPage() {
     },
   });
 
-  if (isLoading) {
-    return (
-      <div className="space-y-5">
-        <KpiSkeletonGrid />
-        <Skeleton className="h-[156px] w-full rounded-xl" />
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-          <Skeleton className="h-[260px] rounded-xl lg:col-span-5" />
-          <Skeleton className="h-[260px] rounded-xl lg:col-span-7" />
-        </div>
-      </div>
-    );
-  }
-
-  if (isError || !data) {
-    return (
-      <QueryErrorState
-        error={error}
-        onRetry={() => void refetch()}
-        title="无法加载总览仪表盘数据"
-      />
-    );
-  }
+  const showAddDriveCta = data?.counts.drives_total === 0;
 
   return (
-    <div className="space-y-5">
-      <h1 className="sr-only">总览仪表盘</h1>
-      <KpiGrid counts={data.counts} cache={data.cache} drives={data.drives} />
-
-      <QuickConnectCard serverId={data.server_id} />
-
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        {/* Drives summary */}
-        <Card className="flex flex-col overflow-hidden lg:col-span-5">
-          <CardHeader
-            title="网盘连接状态"
-            actions={
-              <Link
-                to="/drives"
-                className="inline-flex items-center gap-1 text-[12px] font-medium text-accent-text hover:underline"
+    <div className="flex h-full min-h-0 flex-col overflow-hidden">
+      <ViewHeader
+        title="概览"
+        actions={
+          <>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label="刷新概览"
+              title="刷新"
+              disabled={isFetching}
+              onClick={() => void refetch()}
+            >
+              <RefreshCw
+                className={cn('h-4 w-4', isFetching && 'animate-spin')}
+                strokeWidth={1.65}
+              />
+            </Button>
+            {showAddDriveCta && (
+              <Button
+                variant="primary"
+                size="sm"
+                icon={<Plus className="h-3.5 w-3.5" strokeWidth={1.65} />}
+                onClick={() => navigate('/drives')}
               >
-                管理全部
-                <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.75} />
-              </Link>
-            }
-          />
-          <div className="divide-y divide-border-subtle">
-            {data.drives.length === 0 ? (
-              <div className="flex flex-col items-center justify-center px-5 py-10 text-center">
-                <HardDrive className="mb-2 h-6 w-6 text-ink-muted" strokeWidth={1.6} />
-                <p className="text-[13px] text-ink-secondary">尚未配置任何网盘</p>
-                <Link
-                  to="/drives"
-                  className="mt-2 text-[12.5px] font-medium text-accent-text hover:underline"
-                >
-                  前往添加网盘 →
-                </Link>
-              </div>
-            ) : (
-              data.drives.slice(0, 5).map((drive) => {
-                const is115 = drive.provider_type === '115_open';
-                const isBaidu = drive.provider_type === 'baidu_netdisk';
-                const isOAuthCloud = is115 || isBaidu;
-                const dotClass = !drive.is_enabled
-                  ? 'bg-status-muted'
-                  : isOAuthCloud && drive.auth_status === 'reauth_required'
-                    ? 'bg-status-danger'
-                    : isOAuthCloud && drive.auth_status === 'expiring_soon'
-                      ? 'bg-status-warn'
-                      : 'bg-status-ok';
-                const dotTitle = !drive.is_enabled
-                  ? '已停用'
-                  : isOAuthCloud && drive.auth_status === 'reauth_required'
-                    ? '需重新扫码'
-                    : isOAuthCloud && drive.auth_status === 'expiring_soon'
-                      ? '凭证即将过期'
-                      : '正常启用';
-
-                return (
-                  <div
-                    key={drive.id}
-                    className="flex items-center justify-between gap-3 px-5 py-3"
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <span
-                        title={dotTitle}
-                        className={`h-2 w-2 shrink-0 rounded-full ${dotClass}`}
-                        aria-hidden="true"
-                      />
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="truncate text-[13px] font-medium text-ink-primary">
-                            {drive.name}
-                          </span>
-                          <Badge
-                            variant={
-                              drive.provider_type === 'openlist' || isBaidu
-                                ? 'info'
-                                : is115
-                                  ? 'accent'
-                                  : 'mono'
-                            }
-                          >
-                            {drive.provider_type === 'openlist'
-                              ? 'OpenList'
-                              : isBaidu
-                                ? '百度网盘'
-                                : is115
-                                  ? '115 开放平台'
-                                  : 'Mock'}
-                          </Badge>
-                          {isOAuthCloud && drive.auth_status === 'authorized' && (
-                            <Badge variant="ok" dot>
-                              已授权
-                            </Badge>
-                          )}
-                          {isOAuthCloud && drive.auth_status === 'expiring_soon' && (
-                            <Badge variant="warn" dot>
-                              即将过期
-                            </Badge>
-                          )}
-                          {isOAuthCloud && drive.auth_status === 'reauth_required' && (
-                            <Badge variant="danger" dot>
-                              需重新扫码
-                            </Badge>
-                          )}
-                        </div>
-                        <div className="truncate font-mono text-[11.5px] text-ink-muted">
-                          {drive.provider_type === 'mock'
-                            ? '内置演示源 · 免配置'
-                            : is115
-                              ? `AppID ${drive.app_id_mask ?? '••••'}`
-                              : isBaidu
-                                ? `${drive.stream_mode === 'redirect' ? '302 直连' : '代理拉流'}${drive.app_id_mask ? ` · AppKey ${drive.app_id_mask}` : ''}`
-                                : formatHostFromUrl(drive.base_url)}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="shrink-0 text-right font-mono text-[11.5px] text-ink-muted tabular-nums">
-                      <div>{drive.rate_limit_qps.toFixed(1)} QPS</div>
-                      <div className="text-[11px]">{drive.mount_count} 个挂载</div>
-                    </div>
-                  </div>
-                );
-              })
+                添加网盘
+              </Button>
             )}
-          </div>
-        </Card>
+          </>
+        }
+      />
 
-        {/* Recent scans */}
-        <div className="lg:col-span-7">
-          <RecentScansTable scans={data.recent_scans} />
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto w-full max-w-[1040px] space-y-8 px-4 py-6 md:px-6 md:py-7">
+          {isLoading ? (
+            <>
+              <KpiSkeletonGrid />
+              <Skeleton className="h-[46px] w-full rounded-lg" />
+              <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
+                <div className="space-y-2 lg:col-span-5">
+                  <Skeleton className="h-4 w-20" />
+                  <Skeleton className="h-11 w-full" />
+                  <Skeleton className="h-11 w-full" />
+                  <Skeleton className="h-11 w-full" />
+                </div>
+                <div className="space-y-2 lg:col-span-7">
+                  <Skeleton className="h-4 w-20" />
+                  <Skeleton className="h-11 w-full" />
+                  <Skeleton className="h-11 w-full" />
+                  <Skeleton className="h-11 w-full" />
+                </div>
+              </div>
+            </>
+          ) : isError || !data ? (
+            <QueryErrorState
+              error={error}
+              onRetry={() => void refetch()}
+              title="无法加载概览数据"
+            />
+          ) : (
+            <>
+              <MetricStrip counts={data.counts} cache={data.cache} drives={data.drives} />
+
+              <PlayerConnectBar serverId={data.server_id} />
+
+              <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
+                <section aria-label="网盘状态" className="min-w-0 lg:col-span-5">
+                  <div className="flex items-center justify-between gap-2 border-b border-border-subtle pb-2.5">
+                    <h2 className="text-[13px] leading-[18px] font-semibold tracking-[-0.005em] text-ink-primary">
+                      网盘状态
+                    </h2>
+                    <Link
+                      to="/drives"
+                      className="text-[12px] text-ink-muted transition-colors hover:text-ink-primary"
+                    >
+                      管理
+                    </Link>
+                  </div>
+
+                  {data.drives.length === 0 ? (
+                    <EmptyState
+                      compact
+                      icon={<HardDrive strokeWidth={1.65} />}
+                      title="尚未添加网盘"
+                      description="添加网盘后即可挂载目录并开始同步。"
+                    />
+                  ) : (
+                    <ListContainer>
+                      {data.drives.slice(0, 6).map((drive) => {
+                        const status = getDriveRowStatus(drive);
+                        return (
+                          <ListRow
+                            key={drive.id}
+                            onClick={() => navigate(`/drives?id=${encodeURIComponent(drive.id)}`)}
+                            className="min-h-[44px] py-2"
+                          >
+                            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                              <StatusDot tone={status.tone} />
+                              <span className="truncate text-[13px] font-medium text-ink-primary">
+                                {drive.name}
+                              </span>
+                              <span
+                                className={cn(
+                                  'shrink-0 whitespace-nowrap text-[12px]',
+                                  status.subClass,
+                                )}
+                              >
+                                {status.subLabel}
+                              </span>
+                            </div>
+                            <span className="shrink-0 whitespace-nowrap text-[12px] text-ink-muted tabular-nums">
+                              {drive.mount_count} 个目录
+                            </span>
+                          </ListRow>
+                        );
+                      })}
+                    </ListContainer>
+                  )}
+                </section>
+
+                <div className="min-w-0 lg:col-span-7">
+                  <RecentSyncList scans={data.recent_scans} />
+                </div>
+              </div>
+            </>
+          )}
         </div>
       </div>
     </div>

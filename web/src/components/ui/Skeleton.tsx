@@ -11,18 +11,12 @@ export function Skeleton({ className }: { className?: string }) {
 
 export function KpiSkeletonGrid() {
   return (
-    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+    <div className="grid grid-cols-2 border-y border-border-subtle divide-y lg:grid-cols-4 lg:divide-y-0 lg:divide-x divide-border-subtle">
       {Array.from({ length: 4 }).map((_, i) => (
-        <div
-          key={i}
-          className="rounded-xl border border-border-default bg-surface p-4 space-y-3"
-        >
-          <div className="flex items-center justify-between">
-            <Skeleton className="h-3.5 w-24" />
-            <Skeleton className="h-7 w-7 rounded-md" />
-          </div>
-          <Skeleton className="h-7 w-20" />
-          <Skeleton className="h-3 w-36" />
+        <div key={i} className="space-y-2.5 px-5 py-5">
+          <Skeleton className="h-3 w-16" />
+          <Skeleton className="h-7 w-14" />
+          <Skeleton className="h-3 w-28" />
         </div>
       ))}
     </div>

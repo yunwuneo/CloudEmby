@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as std_et
 from dataclasses import dataclass, field
+from typing import Literal
 
 import defusedxml.ElementTree as DefusedET
 from defusedxml.common import DefusedXmlException
@@ -31,6 +32,7 @@ class ParsedNfoData:
 
     tmdb_id: int | None = None
     imdb_id: str | None = None
+    media_type: Literal["movie", "tv", "episode", "season"] | None = None
     title: str | None = None
     original_title: str | None = None
     year: int | None = None
@@ -114,6 +116,17 @@ def _safe_parse_xml(raw: bytes) -> std_et.Element:
 def parse_nfo_bytes(raw: bytes) -> ParsedNfoData:
     """Parse Kodi/Emby NFO XML safely with defusedxml (strictly rejecting XXE/DTD)."""
     root = _safe_parse_xml(raw)
+    root_tag = root.tag.rsplit("}", 1)[-1].strip().lower()
+    if root_tag == "movie":
+        media_type: Literal["movie", "tv", "episode", "season"] | None = "movie"
+    elif root_tag == "tvshow":
+        media_type = "tv"
+    elif root_tag == "episodedetails":
+        media_type = "episode"
+    elif root_tag == "season":
+        media_type = "season"
+    else:
+        media_type = None
 
     tmdb_id = _parse_positive_int(_clean_text(root.find("tmdbid")))
     if tmdb_id is None:
@@ -202,6 +215,7 @@ def parse_nfo_bytes(raw: bytes) -> ParsedNfoData:
     return ParsedNfoData(
         tmdb_id=tmdb_id,
         imdb_id=imdb_id,
+        media_type=media_type,
         title=title,
         original_title=original_title,
         year=year,

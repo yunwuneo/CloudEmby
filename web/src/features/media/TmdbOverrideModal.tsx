@@ -6,13 +6,12 @@ import {
   type FormEvent,
   type KeyboardEvent,
 } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertCircle, GitMerge, Search, Star } from 'lucide-react';
 import { api, getErrorMessage } from '../../lib/api-client';
 import { cn } from '../../lib/cn';
-import { truncateMiddleId } from '../../lib/format';
 import type { MediaDetailItem, TmdbCandidateItem } from '../../types/admin';
-import { Badge } from '../../components/ui/Badge';
 import { Button } from '../../components/ui/Button';
 import { Input } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
@@ -65,6 +64,7 @@ export function TmdbOverrideModal({
   onApplied,
 }: TmdbOverrideModalProps) {
   const queryClient = useQueryClient();
+  const navigate = useNavigate();
   const toast = useToast();
   const listboxRef = useRef<HTMLDivElement>(null);
   const previewSeqRef = useRef(0);
@@ -170,6 +170,19 @@ export function TmdbOverrideModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, item?.id]);
 
+  const settingsQuery = useQuery({
+    queryKey: ['settings'],
+    queryFn: () => api.settings.get(),
+    enabled: open,
+    staleTime: 60_000,
+  });
+
+  const tmdbConfigured = Boolean(
+    settingsQuery.data?.tmdb_enabled && settingsQuery.data?.tmdb_has_credential,
+  );
+  const tmdbUnconfigured = settingsQuery.isSuccess && !tmdbConfigured;
+  const searchAllowed = settingsQuery.isError || (settingsQuery.isSuccess && tmdbConfigured);
+
   const searchQueryObj = useQuery({
     queryKey: [
       'tmdb-search',
@@ -183,7 +196,11 @@ export function TmdbOverrideModal({
         media_type: submittedSearch!.mediaType,
         year: submittedSearch!.year,
       }),
-    enabled: open && mode === 'search' && Boolean(submittedSearch?.q),
+    enabled:
+      open &&
+      mode === 'search' &&
+      Boolean(submittedSearch?.q) &&
+      searchAllowed,
     staleTime: 60_000,
     retry: 0,
   });
@@ -228,11 +245,12 @@ export function TmdbOverrideModal({
 
       if (res.merged) {
         toast.success(
-          `已与库内已有「${res.item.title}」自动合并，物理源与全部播放进度均已保留`,
+          `已与「${res.item.title}」自动合并，视频版本与观看记录均已保留`,
         );
       } else {
         toast.success(
-          `已更新元数据：${res.item.title}${res.item.tmdb_id ? ` (TMDB #${res.item.tmdb_id})` : ''}`,
+          `已更新信息：${res.item.title}`,
+          res.item.tmdb_id ? `TMDB #${res.item.tmdb_id}` : undefined,
         );
       }
 
@@ -240,7 +258,7 @@ export function TmdbOverrideModal({
       onClose();
     },
     onError: (err) => {
-      toast.error('应用 TMDB 元数据失败', getErrorMessage(err));
+      toast.error('应用匹配信息失败', getErrorMessage(err));
     },
   });
 
@@ -249,10 +267,12 @@ export function TmdbOverrideModal({
 
   const handleSearchSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (tmdbUnconfigured) return;
     const trimmed = searchQuery.trim();
     if (!trimmed) return;
-    const parsedYear =
-      /^\d{4}$/.test(searchYear.trim()) ? Number.parseInt(searchYear.trim(), 10) : undefined;
+    const parsedYear = /^\d{4}$/.test(searchYear.trim())
+      ? Number.parseInt(searchYear.trim(), 10)
+      : undefined;
     if (
       submittedSearch &&
       submittedSearch.q === trimmed &&
@@ -273,7 +293,7 @@ export function TmdbOverrideModal({
   const handlePreviewDirect = (e: FormEvent) => {
     e.preventDefault();
     if (!parsedDirect.id) {
-      setDirectError('请输入有效的正整数 TMDB ID 或完整 TMDB 网页链接');
+      setDirectError('请输入有效的 TMDB ID 或 TMDB 网页链接');
       return;
     }
     setDirectError(null);
@@ -323,9 +343,9 @@ export function TmdbOverrideModal({
 
   const footerSelectionText = useMemo(() => {
     if (mode === 'search') {
-      if (!selectedCandidate) return '请选择一条候选条目';
+      if (!selectedCandidate) return '请选择一条结果';
       const yr = selectedCandidate.year ? ` (${selectedCandidate.year})` : '';
-      return `已选：${selectedCandidate.title}${yr} · TMDB #${selectedCandidate.tmdb_id}`;
+      return `${selectedCandidate.title}${yr} · #${selectedCandidate.tmdb_id}`;
     }
     if (
       directPreview &&
@@ -333,13 +353,15 @@ export function TmdbOverrideModal({
       directPreview.media_type === tmdbMediaType
     ) {
       const yr = directPreview.year ? ` (${directPreview.year})` : '';
-      return `已校验：${directPreview.title}${yr} · TMDB #${directPreview.tmdb_id}`;
+      return `${directPreview.title}${yr} · #${directPreview.tmdb_id}`;
     }
     if (parsedDirect.id) {
-      return `待应用：TMDB #${parsedDirect.id}`;
+      return `TMDB #${parsedDirect.id}`;
     }
-    return '请输入有效的 TMDB ID';
+    return '请输入 TMDB ID';
   }, [mode, selectedCandidate, directPreview, parsedDirect.id, tmdbMediaType]);
+
+  const itemTypeLabel = item?.item_type === 'Series' ? '剧集' : '电影';
 
   return (
     <Modal
@@ -347,20 +369,21 @@ export function TmdbOverrideModal({
       onClose={applyMutation.isPending ? () => undefined : onClose}
       closeOnBackdrop={!applyMutation.isPending}
       size="lg"
-      title="手动指定 / 搜索 TMDB 元数据"
+      title="匹配信息"
       description={
         item
-          ? `当前条目：${item.title}${item.year ? ` (${item.year})` : ''} · ${item.item_type} · ItemId ${truncateMiddleId(item.id, 8, 4)}`
+          ? `${item.title}${item.year ? ` (${item.year})` : ''} · ${itemTypeLabel}`
           : undefined
       }
       footer={
         <div className="flex w-full flex-wrap items-center justify-between gap-3">
-          <span className="min-w-0 truncate font-mono text-[12px] text-ink-secondary">
+          <span className="min-w-0 truncate text-[12px] text-ink-muted tabular-nums">
             {footerSelectionText}
           </span>
           <div className="flex shrink-0 items-center gap-2">
             <Button
-              variant="secondary"
+              variant="ghost"
+              size="sm"
               onClick={onClose}
               disabled={applyMutation.isPending}
             >
@@ -368,11 +391,12 @@ export function TmdbOverrideModal({
             </Button>
             <Button
               variant="primary"
+              size="sm"
               loading={applyMutation.isPending}
               disabled={!targetTmdbId}
               onClick={handleApply}
             >
-              应用并更新元数据
+              应用
             </Button>
           </div>
         </div>
@@ -380,12 +404,13 @@ export function TmdbOverrideModal({
     >
       <div className="space-y-4">
         <SegmentedControl<OverrideMode>
-          ariaLabel="TMDB 指定模式"
+          size="sm"
+          ariaLabel="匹配方式"
           value={mode}
           onChange={setMode}
           options={[
-            { value: 'search', label: '在线搜索 TMDB' },
-            { value: 'direct', label: '直接输入 TMDB ID' },
+            { value: 'search', label: '在线搜索' },
+            { value: 'direct', label: '输入 TMDB ID' },
           ]}
         />
 
@@ -396,14 +421,16 @@ export function TmdbOverrideModal({
               className="flex flex-wrap items-center gap-2 sm:flex-nowrap"
             >
               <Input
-                aria-label="TMDB 搜索片名"
+                size="sm"
+                aria-label="搜索片名"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="输入电影或剧集片名..."
+                placeholder="输入电影或剧集片名…"
                 containerClassName="min-w-[180px] flex-1"
               />
               <Input
-                aria-label="发行年份"
+                size="sm"
+                aria-label="年份"
                 mono
                 inputMode="numeric"
                 maxLength={4}
@@ -412,14 +439,15 @@ export function TmdbOverrideModal({
                   setSearchYear(e.target.value.replace(/\D/g, '').slice(0, 4))
                 }
                 placeholder="年份"
-                containerClassName="w-[92px] shrink-0"
+                containerClassName="w-[84px] shrink-0"
               />
               <Button
                 type="submit"
                 variant="secondary"
+                size="sm"
                 loading={searchQueryObj.isFetching}
                 disabled={!searchQuery.trim()}
-                icon={<Search className="h-3.5 w-3.5" strokeWidth={1.75} />}
+                icon={<Search className="h-3.5 w-3.5" strokeWidth={1.65} />}
               >
                 搜索
               </Button>
@@ -428,22 +456,42 @@ export function TmdbOverrideModal({
             <div
               ref={listboxRef}
               role="listbox"
-              aria-label="TMDB 搜索候选列表"
+              aria-label="搜索结果"
               aria-activedescendant={
                 selectedCandidate ? `tmdb-opt-${selectedCandidate.tmdb_id}` : undefined
               }
               tabIndex={0}
               onKeyDown={handleListboxKeyDown}
-              className="h-[280px] overflow-y-auto rounded-lg border border-border-default bg-surface divide-y divide-border-subtle focus-visible:outline-2 focus-visible:outline-accent"
+              className="h-[280px] divide-y divide-border-subtle overflow-y-auto rounded-lg border border-border-default bg-canvas focus-visible:outline-2 focus-visible:outline-accent"
             >
-              {searchQueryObj.isFetching ? (
+              {tmdbUnconfigured && !searchQueryObj.isError ? (
+                <div className="flex h-full flex-col items-center justify-center gap-2.5 p-6 text-center">
+                  <AlertCircle className="h-5 w-5 text-ink-muted" strokeWidth={1.65} />
+                  <p className="text-[13px] font-medium text-ink-secondary">
+                    尚未配置 TMDB 凭据
+                  </p>
+                  <p className="text-[12px] text-ink-muted">
+                    前往设置开启 TMDB 元数据并填写凭据后，即可在线搜索匹配信息。
+                  </p>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      onClose();
+                      navigate('/settings?tab=scraper');
+                    }}
+                  >
+                    前往设置
+                  </Button>
+                </div>
+              ) : searchQueryObj.isFetching ? (
                 <div className="space-y-2.5 p-3">
                   {Array.from({ length: 4 }).map((_, idx) => (
                     <div key={idx} className="flex items-center gap-3">
                       <Skeleton className="h-[66px] w-[44px] shrink-0 rounded-md" />
                       <div className="flex-1 space-y-2">
                         <Skeleton className="h-4 w-48" />
-                        <Skeleton className="h-3 w-36" />
+                        <Skeleton className="h-3 w-32" />
                         <Skeleton className="h-3 w-full" />
                       </div>
                     </div>
@@ -451,25 +499,25 @@ export function TmdbOverrideModal({
                 </div>
               ) : searchQueryObj.isError ? (
                 <div className="flex h-full flex-col items-center justify-center gap-2.5 p-6 text-center">
-                  <AlertCircle className="h-5 w-5 text-status-danger-text" strokeWidth={1.75} />
+                  <AlertCircle className="h-5 w-5 text-status-danger-text" strokeWidth={1.65} />
                   <p className="text-[12.5px] text-status-danger-text">
-                    {getErrorMessage(searchQueryObj.error, 'TMDB 在线检索失败')}
+                    {getErrorMessage(searchQueryObj.error, 'TMDB 搜索失败')}
                   </p>
                   <Button
                     variant="secondary"
                     size="sm"
                     onClick={() => void searchQueryObj.refetch()}
                   >
-                    重试检索
+                    重试
                   </Button>
                 </div>
               ) : results.length === 0 ? (
-                <div className="flex h-full flex-col items-center justify-center gap-1.5 p-6 text-center">
+                <div className="flex h-full flex-col items-center justify-center gap-1 p-6 text-center">
                   <p className="text-[13px] font-medium text-ink-secondary">
-                    {submittedSearch ? '未找到匹配的 TMDB 候选条目' : '请输入片名后点击搜索'}
+                    {submittedSearch ? '未找到匹配结果' : '输入片名后点击搜索'}
                   </p>
                   <p className="text-[12px] text-ink-muted">
-                    可尝试去掉年份、改用英文原名，或切换「直接输入 TMDB ID」。
+                    可尝试去掉年份、使用原名，或切换「输入 TMDB ID」。
                   </p>
                 </div>
               ) : (
@@ -489,9 +537,7 @@ export function TmdbOverrideModal({
                       }}
                       className={cn(
                         'flex w-full items-start gap-3 px-3.5 py-2.5 text-left transition-colors',
-                        selected
-                          ? 'bg-accent-soft/60 ring-1 ring-inset ring-accent-border'
-                          : 'hover:bg-surface-hover/70',
+                        selected ? 'bg-surface-active' : 'hover:bg-surface-hover',
                       )}
                     >
                       <TmdbCandidatePoster
@@ -502,7 +548,7 @@ export function TmdbOverrideModal({
 
                       <div className="min-w-0 flex-1 space-y-1">
                         <div className="flex flex-wrap items-baseline gap-1.5">
-                          <span className="text-[13.5px] font-semibold text-ink-primary">
+                          <span className="text-[13px] font-semibold text-ink-primary">
                             {candidate.title}
                           </span>
                           {candidate.year && (
@@ -518,11 +564,11 @@ export function TmdbOverrideModal({
                             )}
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <Badge variant="mono">TMDB #{candidate.tmdb_id}</Badge>
+                        <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-ink-muted tabular-nums">
+                          <span className="font-mono">#{candidate.tmdb_id}</span>
                           {candidate.vote_average !== null && candidate.vote_average > 0 && (
-                            <span className="inline-flex items-center gap-1 font-mono text-[11.5px] text-status-warn-text tabular-nums">
-                              <Star className="h-3 w-3 fill-current" />
+                            <span className="inline-flex items-center gap-0.5 text-status-warn-text">
+                              <Star className="h-3 w-3 fill-current" strokeWidth={1.65} />
                               {candidate.vote_average.toFixed(1)}
                             </span>
                           )}
@@ -543,7 +589,7 @@ export function TmdbOverrideModal({
                           'mt-1 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition-colors',
                           selected
                             ? 'border-accent bg-accent/15'
-                            : 'border-border-strong bg-surface',
+                            : 'border-border-strong bg-transparent',
                         )}
                       >
                         {selected && <span className="h-2 w-2 rounded-full bg-accent" />}
@@ -558,7 +604,8 @@ export function TmdbOverrideModal({
           <div className="space-y-3">
             <form onSubmit={handlePreviewDirect} className="flex items-start gap-2">
               <Input
-                aria-label="直接输入 TMDB ID 或链接"
+                size="sm"
+                aria-label="输入 TMDB ID 或链接"
                 mono
                 value={directInput}
                 onChange={(e) => {
@@ -576,11 +623,11 @@ export function TmdbOverrideModal({
                     setDirectPreview(null);
                   }
                 }}
-                placeholder="例如 693134 或 https://www.themoviedb.org/movie/693134-..."
+                placeholder="例如 693134 或 TMDB 网页链接"
                 hint={
                   parsedDirect.fromUrl && parsedDirect.id
-                    ? `已自动从链接提取 TMDB ID：${parsedDirect.id}`
-                    : '支持纯数字 ID 或粘贴完整 TMDB 网页链接，自动提取正整数 ID。'
+                    ? `已识别 ID：${parsedDirect.id}`
+                    : '支持纯数字 ID 或完整 themoviedb.org 链接。'
                 }
                 error={directError ?? undefined}
                 containerClassName="flex-1"
@@ -588,26 +635,27 @@ export function TmdbOverrideModal({
               <Button
                 type="submit"
                 variant="secondary"
+                size="sm"
                 loading={previewMutation.isPending}
                 disabled={!parsedDirect.id}
               >
-                预览校验
+                预览
               </Button>
             </form>
 
             {previewMutation.isPending ? (
-              <div className="flex items-center gap-3 rounded-lg border border-border-default bg-surface p-3.5">
+              <div className="flex items-center gap-3 rounded-lg border border-border-subtle p-3">
                 <Skeleton className="h-[66px] w-[44px] shrink-0 rounded-md" />
                 <div className="flex-1 space-y-2">
                   <Skeleton className="h-4 w-48" />
-                  <Skeleton className="h-3 w-32" />
+                  <Skeleton className="h-3 w-28" />
                   <Skeleton className="h-3 w-full" />
                 </div>
               </div>
             ) : directPreview &&
               directPreview.tmdb_id === parsedDirect.id &&
               directPreview.media_type === tmdbMediaType ? (
-              <div className="flex items-start gap-3 rounded-lg border border-accent-border bg-accent-soft/40 p-3.5">
+              <div className="flex items-start gap-3 rounded-lg border border-border-default bg-surface-subtle/60 p-3">
                 <TmdbCandidatePoster
                   posterProxyUrl={directPreview.poster_proxy_url}
                   title={directPreview.title}
@@ -615,7 +663,7 @@ export function TmdbOverrideModal({
                 />
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-baseline gap-1.5">
-                    <span className="text-[13.5px] font-semibold text-ink-primary">
+                    <span className="text-[13px] font-semibold text-ink-primary">
                       {directPreview.title}
                     </span>
                     {directPreview.year && (
@@ -630,11 +678,11 @@ export function TmdbOverrideModal({
                         </span>
                       )}
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge variant="mono">TMDB #{directPreview.tmdb_id}</Badge>
+                  <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-ink-muted tabular-nums">
+                    <span className="font-mono">#{directPreview.tmdb_id}</span>
                     {directPreview.vote_average !== null && directPreview.vote_average > 0 && (
-                      <span className="inline-flex items-center gap-1 font-mono text-[11.5px] text-status-warn-text tabular-nums">
-                        <Star className="h-3 w-3 fill-current" />
+                      <span className="inline-flex items-center gap-0.5 text-status-warn-text">
+                        <Star className="h-3 w-3 fill-current" strokeWidth={1.65} />
                         {directPreview.vote_average.toFixed(1)}
                       </span>
                     )}
@@ -647,28 +695,25 @@ export function TmdbOverrideModal({
                 </div>
               </div>
             ) : (
-              <div className="rounded-lg border border-dashed border-border-default bg-surface-subtle/50 px-4 py-5 text-center text-[12px] text-ink-muted">
-                点击「预览校验」可先核对 TMDB 片名与海报；确认无误后点击下方「应用并更新元数据」。
-              </div>
+              <p className="py-4 text-center text-[12px] text-ink-muted">
+                点击「预览」可核对片名与海报，也可直接点击「应用」。
+              </p>
             )}
           </div>
         )}
 
         <div className="border-t border-border-subtle pt-3.5">
           <Switch
-            label="锁定元数据（后续扫盘不覆盖）"
-            description="开启后该条目的片名、海报与 TMDB 绑定将被锁定，增量扫描与批量刮削不覆盖。"
+            label="锁定信息"
+            description="开启后，后续扫描不会覆盖此条目的片名、海报与绑定关系。"
             checked={lockMetadata}
             onChange={setLockMetadata}
           />
         </div>
 
-        <div className="flex items-start gap-2.5 rounded-lg border border-accent-border/60 bg-accent-soft/40 px-3.5 py-2.5 text-[12px] leading-relaxed text-ink-secondary">
-          <GitMerge className="mt-0.5 h-4 w-4 shrink-0 text-accent-text" strokeWidth={1.75} />
-          <span>
-            <strong className="font-medium text-ink-primary">安心提示：</strong>
-            若库内已存在相同 TMDB ID 的逻辑条目，系统将自动合并全部物理文件源并完整保留所有用户的播放进度与收藏，不会丢失记录。
-          </span>
+        <div className="flex items-start gap-2 text-[12px] leading-snug text-ink-muted">
+          <GitMerge className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-disabled" strokeWidth={1.65} />
+          <span>若片库中已存在相同条目，将自动合并视频版本并保留全部观看记录。</span>
         </div>
       </div>
     </Modal>

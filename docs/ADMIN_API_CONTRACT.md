@@ -243,8 +243,10 @@ Response: `{ "ok": true }`
 
 ## 5. 片库检视
 
-- `GET /api/admin/media?library_id=&item_type=&q=&multi_source_only=false&sort=date_added&page=1&page_size=20`
+- `GET /api/admin/media?library_id=&item_type=&scrape_status=&q=&multi_source_only=false&include_unavailable=false&sort=date_added&page=1&page_size=20`
   - 当 `item_type` 未指定时默认展示顶层逻辑项（`Movie` 与 `Series`）。
+  - `scrape_status` 可选值：`scraped`、`unscraped`、`failed`、`locked`。
+  - `include_unavailable` 默认为 `false`（仅返回 `is_available=true` 的条目）；设为 `true` 时包含已下线条目。
   - Response:
     ```json
     {
@@ -276,7 +278,8 @@ Response: `{ "ok": true }`
       "page_size": 20
     }
     ```
-- `GET /api/admin/media/{item_id}` → Response:
+- `GET /api/admin/media/{item_id}?include_unavailable=false` → Response:
+  - 当剧集自身可用且 `include_unavailable=false` 时，返回的 `seasons` 与 `episodes` 仅包含 `is_available=true` 的季/集。
   ```json
   {
     "id": "...",

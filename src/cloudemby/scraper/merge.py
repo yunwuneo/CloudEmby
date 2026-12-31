@@ -29,6 +29,38 @@ def _max_dt(a: datetime | None, b: datetime | None) -> datetime | None:
     return ua if ua >= ub else ub
 
 
+def merge_play_state_values(w_state: UserPlayState, l_state: UserPlayState) -> None:
+    """Merge loser UserPlayState fields into winner UserPlayState in-place."""
+    merged_played = bool(w_state.played or l_state.played)
+    merged_fav = bool(w_state.is_favorite or l_state.is_favorite)
+    merged_count = max(int(w_state.play_count or 0), int(l_state.play_count or 0))
+    w_last = _to_utc(w_state.last_played_at)
+    l_last = _to_utc(l_state.last_played_at)
+    merged_last = _max_dt(w_last, l_last)
+
+    if merged_played:
+        w_state.position_ticks = 0
+        if (l_last or _MIN_UTC) > (w_last or _MIN_UTC) and l_state.last_media_source_id:
+            w_state.last_media_source_id = l_state.last_media_source_id
+    else:
+        w_pos = int(w_state.position_ticks or 0)
+        l_pos = int(l_state.position_ticks or 0)
+        if l_pos > 0 and w_pos <= 0:
+            w_state.position_ticks = l_pos
+            w_state.last_media_source_id = l_state.last_media_source_id
+        elif l_pos > 0 and w_pos > 0:
+            w_key = (w_last or _MIN_UTC, w_pos)
+            l_key = (l_last or _MIN_UTC, l_pos)
+            if l_key > w_key:
+                w_state.position_ticks = l_pos
+                w_state.last_media_source_id = l_state.last_media_source_id
+
+    w_state.played = merged_played
+    w_state.is_favorite = merged_fav
+    w_state.play_count = merged_count
+    w_state.last_played_at = merged_last
+
+
 async def _merge_single_node(
     session: AsyncSession,
     winner: MediaItem,
@@ -66,34 +98,7 @@ async def _merge_single_node(
             l_state.media_item_id = winner_id
             continue
 
-        merged_played = bool(w_state.played or l_state.played)
-        merged_fav = bool(w_state.is_favorite or l_state.is_favorite)
-        merged_count = max(int(w_state.play_count or 0), int(l_state.play_count or 0))
-        w_last = _to_utc(w_state.last_played_at)
-        l_last = _to_utc(l_state.last_played_at)
-        merged_last = _max_dt(w_last, l_last)
-
-        if merged_played:
-            w_state.position_ticks = 0
-            if (l_last or _MIN_UTC) > (w_last or _MIN_UTC) and l_state.last_media_source_id:
-                w_state.last_media_source_id = l_state.last_media_source_id
-        else:
-            w_pos = int(w_state.position_ticks or 0)
-            l_pos = int(l_state.position_ticks or 0)
-            if l_pos > 0 and w_pos <= 0:
-                w_state.position_ticks = l_pos
-                w_state.last_media_source_id = l_state.last_media_source_id
-            elif l_pos > 0 and w_pos > 0:
-                w_key = (w_last or _MIN_UTC, w_pos)
-                l_key = (l_last or _MIN_UTC, l_pos)
-                if l_key > w_key:
-                    w_state.position_ticks = l_pos
-                    w_state.last_media_source_id = l_state.last_media_source_id
-
-        w_state.played = merged_played
-        w_state.is_favorite = merged_fav
-        w_state.play_count = merged_count
-        w_state.last_played_at = merged_last
+        merge_play_state_values(w_state, l_state)
         await session.delete(l_state)
 
     # Flush BEFORE deleting loser because user_play_states.media_item_id is ON DELETE RESTRICT.

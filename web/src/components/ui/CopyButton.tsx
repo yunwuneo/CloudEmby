@@ -12,7 +12,7 @@ export interface CopyButtonProps {
   className?: string;
 }
 
-async function writeClipboard(text: string): Promise<boolean> {
+export async function writeClipboard(text: string): Promise<boolean> {
   try {
     if (navigator.clipboard && window.isSecureContext) {
       await navigator.clipboard.writeText(text);
@@ -41,7 +41,7 @@ export function CopyButton({
   value,
   label,
   copiedLabel = '已复制',
-  ariaLabel = '复制到剪贴板',
+  ariaLabel = '复制',
   size = 'sm',
   variant = 'secondary',
   className,
@@ -68,15 +68,15 @@ export function CopyButton({
   const sizeClass =
     size === 'xs'
       ? label
-        ? 'h-6 px-2 text-[11.5px] gap-1'
-        : 'h-6 w-6 p-0'
+        ? 'h-[26px] px-2 text-[12px] gap-1'
+        : 'h-[26px] w-[26px] p-0'
       : size === 'sm'
         ? label
-          ? 'h-[30px] px-2.5 text-[12px] gap-1.5'
-          : 'h-[30px] w-[30px] p-0'
+          ? 'h-[30px] px-2.5 text-[12.5px] gap-1.5'
+          : 'h-[28px] w-[28px] p-0'
         : label
-          ? 'h-[36px] px-3 text-[12.5px] gap-1.5'
-          : 'h-[36px] w-[36px] p-0';
+          ? 'h-[34px] px-3 text-[13px] gap-1.5'
+          : 'h-[32px] w-[32px] p-0';
 
   return (
     <button
@@ -90,17 +90,19 @@ export function CopyButton({
       className={cn(
         'inline-flex shrink-0 items-center justify-center rounded-md font-medium whitespace-nowrap transition-colors duration-150',
         variant === 'secondary'
-          ? 'border border-border-default bg-surface-elevated hover:border-border-strong hover:bg-surface-hover'
-          : 'hover:bg-surface-hover',
-        copied ? 'text-status-ok-text border-status-ok-border' : 'text-ink-secondary hover:text-ink-primary',
+          ? 'border border-border-default bg-transparent hover:border-border-strong hover:bg-surface-hover'
+          : 'border border-transparent hover:bg-surface-hover',
+        copied
+          ? 'text-status-ok-text border-status-ok-border'
+          : 'text-ink-secondary hover:text-ink-primary',
         sizeClass,
         className,
       )}
     >
       {copied ? (
-        <Check className="h-3.5 w-3.5 shrink-0" strokeWidth={2} />
+        <Check className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
       ) : (
-        <Copy className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+        <Copy className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
       )}
       {label && <span>{copied ? copiedLabel : label}</span>}
     </button>

@@ -16,8 +16,8 @@ export interface DrawerProps {
 }
 
 const widthClasses = {
-  form: 'max-w-[480px]',
-  detail: 'max-w-[600px]',
+  form: 'max-w-[440px]',
+  detail: 'max-w-[560px]',
 };
 
 export function Drawer({
@@ -51,35 +51,38 @@ export function Drawer({
         ref={panelRef}
         tabIndex={-1}
         className={cn(
-          'animate-drawer-in relative z-10 flex h-full w-full flex-col border-l border-border-default bg-surface-elevated shadow-lg focus:outline-none',
+          'animate-drawer-in relative z-10 flex h-full w-full flex-col border-l border-border-default bg-surface-elevated shadow-panel focus:outline-none',
           widthClasses[width],
           className,
         )}
       >
-        <div className="flex items-start justify-between gap-4 border-b border-border-subtle px-5 py-4 shrink-0">
+        <div className="flex min-h-[56px] shrink-0 items-center justify-between gap-4 border-b border-border-subtle px-5 py-3">
           <div className="min-w-0 space-y-0.5">
-            <h2 id={titleId} className="text-[15px] font-semibold text-ink-primary">{title}</h2>
+            <h2
+              id={titleId}
+              className="truncate text-[15px] leading-[20px] font-semibold tracking-[-0.015em] text-ink-primary"
+            >
+              {title}
+            </h2>
             {subtitle && (
-              <p className="text-[12.5px] text-ink-secondary">{subtitle}</p>
+              <p className="truncate text-[12px] leading-[16px] text-ink-muted">{subtitle}</p>
             )}
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="关闭抽屉"
-            title="关闭抽屉"
+            aria-label="关闭"
+            title="关闭"
             className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-ink-muted hover:bg-surface-hover hover:text-ink-primary transition-colors"
           >
-            <X className="h-4 w-4" strokeWidth={1.75} />
+            <X className="h-4 w-4" strokeWidth={1.65} />
           </button>
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">{children}</div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5">{children}</div>
 
         {footer && (
-          <div className="border-t border-border-subtle bg-surface-subtle/70 px-5 py-3.5 shrink-0">
-            {footer}
-          </div>
+          <div className="shrink-0 border-t border-border-subtle px-5 py-3.5">{footer}</div>
         )}
       </aside>
     </div>,

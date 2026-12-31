@@ -23,23 +23,20 @@ const ToastContext = createContext<ToastContextValue | null>(null);
 
 const MAX_TOASTS = 3;
 
-const variantStyles: Record<ToastVariant, string> = {
-  success: 'border-status-ok-border text-status-ok-text',
-  info: 'border-status-info-border text-status-info-text',
-  warning: 'border-status-warn-border text-status-warn-text',
-  error: 'border-status-danger-border text-status-danger-text',
-};
+function getToastKey(input: Pick<ToastRecord, 'variant' | 'title' | 'description'>): string {
+  return `${input.variant}\u0000${input.title}\u0000${input.description ?? ''}`;
+}
 
 function ToastIcon({ variant }: { variant: ToastVariant }) {
   switch (variant) {
     case 'success':
-      return <CheckCircle2 className="h-4 w-4 shrink-0 text-status-ok-text" strokeWidth={1.9} />;
+      return <CheckCircle2 className="h-[15px] w-[15px] shrink-0 text-status-ok-text" strokeWidth={1.65} />;
     case 'warning':
-      return <AlertTriangle className="h-4 w-4 shrink-0 text-status-warn-text" strokeWidth={1.9} />;
+      return <AlertTriangle className="h-[15px] w-[15px] shrink-0 text-status-warn-text" strokeWidth={1.65} />;
     case 'error':
-      return <AlertCircle className="h-4 w-4 shrink-0 text-status-danger-text" strokeWidth={1.9} />;
+      return <AlertCircle className="h-[15px] w-[15px] shrink-0 text-status-danger-text" strokeWidth={1.65} />;
     default:
-      return <Info className="h-4 w-4 shrink-0 text-status-info-text" strokeWidth={1.9} />;
+      return <Info className="h-[15px] w-[15px] shrink-0 text-status-info-text" strokeWidth={1.65} />;
   }
 }
 
@@ -47,29 +44,51 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<ToastRecord[]>([]);
   const nextIdRef = useRef(1);
   const timersRef = useRef<Map<number, number>>(new Map());
+  const activeKeyToIdRef = useRef<Map<string, number>>(new Map());
 
-  const dismiss = useCallback((id: number) => {
+  const clearTimer = useCallback((id: number) => {
     const timer = timersRef.current.get(id);
     if (timer !== undefined) {
       window.clearTimeout(timer);
       timersRef.current.delete(id);
     }
-    setToasts((prev) => prev.filter((item) => item.id !== id));
   }, []);
+
+  const dismiss = useCallback(
+    (id: number) => {
+      clearTimer(id);
+      for (const [key, mappedId] of activeKeyToIdRef.current.entries()) {
+        if (mappedId === id) {
+          activeKeyToIdRef.current.delete(key);
+        }
+      }
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+    },
+    [clearTimer],
+  );
 
   const push = useCallback(
     (input: Omit<ToastRecord, 'id'>) => {
+      const key = getToastKey(input);
+      const existingId = activeKeyToIdRef.current.get(key);
+      if (existingId !== undefined) {
+        clearTimer(existingId);
+      }
+
       const id = nextIdRef.current++;
       const record: ToastRecord = { id, ...input };
+      activeKeyToIdRef.current.set(key, id);
+
       setToasts((prev) => {
-        const next = [...prev, record];
+        const deduped = prev.filter((item) => getToastKey(item) !== key);
+        const next = [...deduped, record];
         if (next.length > MAX_TOASTS) {
           const evicted = next.slice(0, next.length - MAX_TOASTS);
           evicted.forEach((item) => {
-            const t = timersRef.current.get(item.id);
-            if (t !== undefined) {
-              window.clearTimeout(t);
-              timersRef.current.delete(item.id);
+            clearTimer(item.id);
+            const evictedKey = getToastKey(item);
+            if (activeKeyToIdRef.current.get(evictedKey) === item.id) {
+              activeKeyToIdRef.current.delete(evictedKey);
             }
           });
           return next.slice(-MAX_TOASTS);
@@ -80,7 +99,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       const timer = window.setTimeout(() => dismiss(id), ttl);
       timersRef.current.set(id, timer);
     },
-    [dismiss],
+    [clearTimer, dismiss],
   );
 
   const value = useMemo<ToastContextValue>(
@@ -99,34 +118,35 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       {children}
       <div
         aria-live="polite"
-        aria-label="系统通知"
-        className="pointer-events-none fixed inset-x-4 bottom-4 z-[60] flex flex-col gap-2 sm:inset-x-auto sm:bottom-5 sm:right-5 sm:w-[360px]"
+        aria-label="通知"
+        className="pointer-events-none fixed inset-x-4 bottom-4 z-[60] flex flex-col gap-2 sm:inset-x-auto sm:bottom-5 sm:right-5 sm:w-[340px]"
       >
         {toasts.map((item) => (
           <div
             key={item.id}
             role={item.variant === 'error' ? 'alert' : 'status'}
             className={cn(
-              'animate-modal-in pointer-events-auto flex items-start gap-2.5 rounded-lg border bg-surface-elevated px-3.5 py-3 shadow-md',
-              variantStyles[item.variant],
+              'animate-menu-in pointer-events-auto flex items-start gap-2.5 rounded-lg border border-border-default bg-surface-elevated px-3.5 py-2.5 shadow-float',
             )}
           >
             <div className="mt-0.5">
               <ToastIcon variant={item.variant} />
             </div>
             <div className="min-w-0 flex-1 space-y-0.5">
-              <p className="text-[13px] font-medium text-ink-primary">{item.title}</p>
+              <p className="text-[12.5px] font-medium leading-[18px] text-ink-primary">{item.title}</p>
               {item.description && (
-                <p className="text-[12px] text-ink-secondary break-words">{item.description}</p>
+                <p className="text-[12px] leading-[16px] text-ink-secondary break-words">
+                  {item.description}
+                </p>
               )}
             </div>
             <button
               type="button"
               onClick={() => dismiss(item.id)}
               aria-label="关闭通知"
-              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-muted hover:bg-surface-hover hover:text-ink-primary"
+              className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-ink-muted hover:bg-surface-hover hover:text-ink-primary transition-colors"
             >
-              <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <X className="h-3.5 w-3.5" strokeWidth={1.65} />
             </button>
           </div>
         ))}

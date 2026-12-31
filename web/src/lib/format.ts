@@ -111,16 +111,6 @@ export function formatDateTime(iso: string | null | undefined, includeTime = tru
   return `${ymd} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-export function formatHostFromUrl(url: string | null | undefined): string {
-  if (!url) return '—';
-  try {
-    const parsed = new URL(url);
-    return parsed.host;
-  } catch {
-    return url;
-  }
-}
-
 export function formatResolutionBadge(res: string | null | undefined): string {
   if (!res) return '';
   const lower = res.toLowerCase();
@@ -130,10 +120,4 @@ export function formatResolutionBadge(res: string | null | undefined): string {
 
 export function formatEpisodeCode(season: number, episode: number): string {
   return `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`;
-}
-
-export function truncateMiddleId(id: string | null | undefined, head = 8, tail = 4): string {
-  if (!id) return '—';
-  if (id.length <= head + tail + 1) return id;
-  return `${id.slice(0, head)}…${id.slice(-tail)}`;
 }

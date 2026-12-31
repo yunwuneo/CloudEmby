@@ -157,11 +157,28 @@ def parent_drive_path(path: str | None) -> str:
     return normalize_drive_path(parent)
 
 
+def strip_invisible_chars(value: str) -> str:
+    """Remove Unicode format/zero-width (Cf) chars and replace control (Cc) chars with spaces."""
+    if not value:
+        return ""
+    out: list[str] = []
+    for ch in value:
+        cat = unicodedata.category(ch)
+        if cat == "Cf":
+            continue
+        if cat == "Cc":
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def normalize_match_token(text: str | None) -> str:
     """Normalize a movie/series title for fuzzy grouping across CJK and Latin scripts."""
     if not text:
         return ""
-    nfkc = unicodedata.normalize("NFKC", text).lower()
+    sanitized = strip_invisible_chars(text)
+    nfkc = unicodedata.normalize("NFKC", sanitized).lower()
     # Replace underscores and punctuation with single spaces
     cleaned = _NON_WORD_RE.sub(" ", nfkc.replace("_", " "))
     return _MULTI_SPACE_RE.sub(" ", cleaned).strip()
